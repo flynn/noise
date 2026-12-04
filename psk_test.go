@@ -2,6 +2,7 @@ package noise
 
 import (
 	"crypto/rand"
+	"errors"
 	"io"
 	"testing"
 )
@@ -62,7 +63,9 @@ func TestReadPSKUnset(t *testing.T) {
 					// then failed to decrypt, which reported an
 					// authentication error instead.
 					_, _, _, err = r.ReadMessage(nil, msg)
-					assertEqual(t, err, errReadPSKNotSet)
+					if !errors.Is(err, ErrMissingPSK) {
+						t.Fatalf("got error %v, want %v", err, ErrMissingPSK)
+					}
 					assertNoError(t, r.SetPresharedKey(psk))
 				}
 
@@ -117,7 +120,9 @@ func TestWritePSKUnset(t *testing.T) {
 	assertNoError(t, err)
 
 	_, _, _, err = hsR.WriteMessage(nil, nil)
-	assertEqual(t, err, errWritePSKNotSet)
+	if !errors.Is(err, ErrMissingPSK) {
+		t.Fatalf("got error %v, want %v", err, ErrMissingPSK)
+	}
 	assertEqual(t, rng.n, 0)
 	assertLen(t, hsR.LocalEphemeral().Public, 0)
 

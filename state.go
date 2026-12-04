@@ -399,10 +399,10 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	if len(payload) > MaxMsgLen {
 		return nil, nil, nil, errors.New("noise: message is too long")
 	}
-	// Check for a missing PSK before any token changes the handshake state,
-	// so the caller can set it and retry.
+	// Check for a missing PSK before processing any token, so the error leaves
+	// the handshake unchanged and the call can be repeated once the PSK is set.
 	if len(s.psk) == 0 && slices.Contains(s.messagePatterns[s.msgIdx], MessagePatternPSK) {
-		return nil, nil, nil, errWritePSKNotSet
+		return nil, nil, nil, ErrMissingPSK
 	}
 
 	var err error
@@ -489,10 +489,10 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 // ErrShortMessage is returned by ReadMessage if a message is not as long as it should be.
 var ErrShortMessage = errors.New("noise: message is too short")
 
-var (
-	errWritePSKNotSet = errors.New("noise: cannot send psk message without psk set")
-	errReadPSKNotSet  = errors.New("noise: cannot receive psk message without psk set")
-)
+// ErrMissingPSK is returned by WriteMessage and ReadMessage if the message
+// contains a psk token and no preshared key has been set. The handshake state
+// is unchanged, so the call can be repeated after SetPresharedKey.
+var ErrMissingPSK = errors.New("noise: psk message requires a preshared key, but none is set")
 
 func (s *HandshakeState) SetPresharedKey(psk []byte) error {
 	if len(psk) != 32 {
@@ -515,11 +515,13 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	if s.msgIdx > len(s.messagePatterns)-1 {
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
 	}
-	// Check for a missing PSK before reading any token. Rollback restores only
-	// the chaining key and hash, so the check must come before any token
-	// changes the cipher key or the peer's keys.
+	// Check for a missing PSK before processing any token, so the error leaves
+	// the handshake unchanged and the call can be repeated once the PSK is set.
+	// Rollback restores only the chaining key and hash, so this cannot wait
+	// until the psk token: earlier tokens may have changed the cipher key or
+	// the peer's keys by then.
 	if len(s.psk) == 0 && slices.Contains(s.messagePatterns[s.msgIdx], MessagePatternPSK) {
-		return nil, nil, nil, errReadPSKNotSet
+		return nil, nil, nil, ErrMissingPSK
 	}
 
 	rsSet := false
