@@ -99,40 +99,116 @@ type ciphersuite struct {
 
 func (s ciphersuite) Name() []byte { return s.name }
 
+// A dhPrivateKey is a local private key ready for DH operations.
+type dhPrivateKey interface {
+	DH(pubkey []byte) ([]byte, error)
+}
+
+// preparedDHFunc is implemented by DH functions that can do work on a
+// private key once and reuse it for every DH operation with that key.
+type preparedDHFunc interface {
+	// generatePrepared is GenerateKeypair that also returns the new private
+	// key ready for DH operations.
+	generatePrepared(rng io.Reader) (DHKey, dhPrivateKey, error)
+	prepare(privkey []byte) (dhPrivateKey, error)
+}
+
+// prepared returns the cipher suite's DH function if it implements
+// preparedDHFunc. Only cipher suites built by NewCipherSuite are checked.
+func prepared(cs CipherSuite) (preparedDHFunc, bool) {
+	c, ok := cs.(ciphersuite)
+	if !ok {
+		return nil, false
+	}
+	p, ok := c.DHFunc.(preparedDHFunc)
+	return p, ok
+}
+
+// prepareDH returns privkey ready for DH operations with cs.
+func prepareDH(cs CipherSuite, privkey []byte) (dhPrivateKey, error) {
+	if p, ok := prepared(cs); ok {
+		return p.prepare(privkey)
+	}
+	return dhFuncKey{cs, privkey}, nil
+}
+
+// generateDH returns a new keypair from cs, with its private key ready for
+// DH operations.
+func generateDH(cs CipherSuite, rng io.Reader) (DHKey, dhPrivateKey, error) {
+	if p, ok := prepared(cs); ok {
+		return p.generatePrepared(rng)
+	}
+	k, err := cs.GenerateKeypair(rng)
+	if err != nil {
+		return DHKey{}, nil, err
+	}
+	return k, dhFuncKey{cs, k.Private}, nil
+}
+
+// dhFuncKey calls DH on a DH function that has no prepared form.
+type dhFuncKey struct {
+	dh   DHFunc
+	priv []byte
+}
+
+func (k dhFuncKey) DH(pubkey []byte) ([]byte, error) { return k.dh.DH(k.priv, pubkey) }
+
 // DH25519 is the Curve25519 ECDH function.
 var DH25519 DHFunc = dh25519{}
 
+// crypto/ecdh derives the public key whenever it parses an X25519 private
+// key, which costs as much as the DH itself, so dh25519 also implements
+// preparedDHFunc to let a handshake parse each local key only once.
 type dh25519 struct{}
 
-func (dh25519) GenerateKeypair(rng io.Reader) (DHKey, error) {
+func (d dh25519) GenerateKeypair(rng io.Reader) (DHKey, error) {
+	k, _, err := d.generatePrepared(rng)
+	return k, err
+}
+
+func (d dh25519) DH(privkey, pubkey []byte) ([]byte, error) {
+	k, err := d.prepare(privkey)
+	if err != nil {
+		return nil, err
+	}
+	return k.DH(pubkey)
+}
+
+func (dh25519) generatePrepared(rng io.Reader) (DHKey, dhPrivateKey, error) {
 	privkey := make([]byte, 32)
 	if rng == nil {
 		rng = rand.Reader
 	}
 	if _, err := io.ReadFull(rng, privkey); err != nil {
-		return DHKey{}, err
+		return DHKey{}, nil, err
 	}
 	// The private key is built from bytes read from rng, rather than with
 	// ecdh.Curve.GenerateKey, because GenerateKey may ignore its random source
 	// and callers rely on rng for deterministic keys.
 	key, err := ecdh.X25519().NewPrivateKey(privkey)
 	if err != nil {
-		return DHKey{}, err
+		return DHKey{}, nil, err
 	}
-	return DHKey{Private: privkey, Public: key.PublicKey().Bytes()}, nil
+	return DHKey{Private: privkey, Public: key.PublicKey().Bytes()}, x25519PrivateKey{key}, nil
 }
 
-func (dh25519) DH(privkey, pubkey []byte) ([]byte, error) {
-	priv, err := ecdh.X25519().NewPrivateKey(privkey)
+func (dh25519) prepare(privkey []byte) (dhPrivateKey, error) {
+	key, err := ecdh.X25519().NewPrivateKey(privkey)
 	if err != nil {
 		return nil, err
 	}
+	return x25519PrivateKey{key}, nil
+}
+
+type x25519PrivateKey struct{ key *ecdh.PrivateKey }
+
+func (k x25519PrivateKey) DH(pubkey []byte) ([]byte, error) {
 	pub, err := ecdh.X25519().NewPublicKey(pubkey)
 	if err != nil {
 		return nil, err
 	}
 	// ECDH returns an error if the result is all zeroes (a low-order public key).
-	return priv.ECDH(pub)
+	return k.key.ECDH(pub)
 }
 
 func (dh25519) DHLen() int     { return 32 }
