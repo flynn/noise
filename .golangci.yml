@@ -1,0 +1,13 @@
+version: "2"
+
+linters:
+  exclusions:
+    rules:
+      # vectorgen is a developer tool that prints test vectors to stdout;
+      # write errors there are not meaningful, and it dot-imports the
+      # package for brevity.
+      - path: ^vectorgen/
+        linters: [errcheck]
+      - path: ^vectorgen/
+        linters: [staticcheck]
+        text: "ST1001:"
