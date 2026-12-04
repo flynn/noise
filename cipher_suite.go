@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"hash"
 	"io"
+	"sync"
 
 	"golang.org/x/crypto/blake2b"
 	"golang.org/x/crypto/blake2s"
@@ -158,14 +159,7 @@ func cipherAESGCM(k [32]byte) Cipher {
 	if err != nil {
 		panic(err)
 	}
-	return aeadCipher{
-		gcm,
-		func(n uint64) []byte {
-			var nonce [12]byte
-			binary.BigEndian.PutUint64(nonce[4:], n)
-			return nonce[:]
-		},
-	}
+	return aeadCipher{AEAD: gcm}
 }
 
 // CipherChaChaPoly is the ChaCha20-Poly1305 AEAD cipher construction.
@@ -176,27 +170,44 @@ func cipherChaChaPoly(k [32]byte) Cipher {
 	if err != nil {
 		panic(err)
 	}
-	return aeadCipher{
-		c,
-		func(n uint64) []byte {
-			var nonce [12]byte
-			binary.LittleEndian.PutUint64(nonce[4:], n)
-			return nonce[:]
-		},
-	}
+	return aeadCipher{AEAD: c, littleEndian: true}
 }
 
 type aeadCipher struct {
 	cipher.AEAD
-	nonce func(uint64) []byte
+	// littleEndian selects how the counter is encoded in the last 8 bytes of
+	// the nonce: little-endian for ChaChaPoly, big-endian for AESGCM.
+	littleEndian bool
+}
+
+// noncePool holds nonce buffers. A nonce built in a local array would be
+// moved to the heap on every call, because it is passed to Seal and Open
+// through the cipher.AEAD interface.
+var noncePool = sync.Pool{New: func() any { return new([12]byte) }}
+
+func (c aeadCipher) nonce(n uint64) *[12]byte {
+	nonce := noncePool.Get().(*[12]byte)
+	// The first 4 bytes are always zero and are never written.
+	if c.littleEndian {
+		binary.LittleEndian.PutUint64(nonce[4:], n)
+	} else {
+		binary.BigEndian.PutUint64(nonce[4:], n)
+	}
+	return nonce
 }
 
 func (c aeadCipher) Encrypt(out []byte, n uint64, ad, plaintext []byte) []byte {
-	return c.Seal(out, c.nonce(n), plaintext, ad)
+	nonce := c.nonce(n)
+	out = c.Seal(out, nonce[:], plaintext, ad)
+	noncePool.Put(nonce)
+	return out
 }
 
 func (c aeadCipher) Decrypt(out []byte, n uint64, ad, ciphertext []byte) ([]byte, error) {
-	return c.Open(out, c.nonce(n), ciphertext, ad)
+	nonce := c.nonce(n)
+	out, err := c.Open(out, nonce[:], ciphertext, ad)
+	noncePool.Put(nonce)
+	return out, err
 }
 
 type hashFn struct {
