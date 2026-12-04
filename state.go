@@ -315,6 +315,9 @@ type Config struct {
 
 // NewHandshakeState starts a new handshake using the provided configuration.
 func NewHandshakeState(c Config) (*HandshakeState, error) {
+	if len(c.StaticKeypair.Public) > MaxMsgLen {
+		return nil, errors.New("noise: static public key is longer than the maximum message length")
+	}
 	hs := &HandshakeState{
 		s:               c.StaticKeypair,
 		e:               c.EphemeralKeypair,
@@ -395,8 +398,8 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	if s.msgIdx > len(s.messagePatterns)-1 {
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
 	}
-	if len(payload) > MaxMsgLen {
-		return nil, nil, nil, errors.New("noise: message is too long")
+	if len(payload) > MaxMsgLen || s.messageLen(len(payload)) > MaxMsgLen {
+		return nil, nil, nil, ErrMessageTooLong
 	}
 
 	var err error
@@ -486,6 +489,44 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 // ErrShortMessage is returned by ReadMessage if a message is not as long as it should be.
 var ErrShortMessage = errors.New("noise: message is too short")
 
+// ErrMessageTooLong is returned by WriteMessage if the handshake message,
+// including keys and authentication tags, would be longer than MaxMsgLen, and
+// by ReadMessage if the received message is longer than MaxMsgLen. The
+// handshake state is unchanged, so WriteMessage can be repeated with a
+// smaller payload.
+var ErrMessageTooLong = errors.New("noise: message is too long")
+
+// messageLen returns the length of the next handshake message with a payload
+// of payloadLen bytes. NewHandshakeState and WriteMessage limit the static key
+// and payload to MaxMsgLen bytes, so the sum cannot overflow.
+func (s *HandshakeState) messageLen(payloadLen int) int {
+	const tagLen = 16
+	n, hasK := 0, s.ss.hasK
+	for _, t := range s.messagePatterns[s.msgIdx] {
+		switch t {
+		case MessagePatternE:
+			n += s.ss.cs.DHLen()
+			if s.willPsk {
+				hasK = true
+			}
+		case MessagePatternS:
+			// WriteMessage sends the configured static key as is, so count
+			// its actual length rather than DHLen.
+			n += len(s.s.Public)
+			if hasK {
+				n += tagLen
+			}
+		case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS, MessagePatternPSK:
+			hasK = true
+		}
+	}
+	n += payloadLen
+	if hasK {
+		n += tagLen
+	}
+	return n
+}
+
 func (s *HandshakeState) SetPresharedKey(psk []byte) error {
 	if len(psk) != 32 {
 		return errors.New("noise: specification mandates 256-bit preshared keys")
@@ -506,6 +547,10 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	}
 	if s.msgIdx > len(s.messagePatterns)-1 {
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
+	}
+
+	if len(message) > MaxMsgLen {
+		return nil, nil, nil, ErrMessageTooLong
 	}
 
 	rsSet := false
