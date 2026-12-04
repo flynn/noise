@@ -2,6 +2,8 @@ package noise
 
 import (
 	"bytes"
+	"crypto/cipher"
+	"encoding/binary"
 	"fmt"
 	"sync"
 	"testing"
@@ -47,17 +49,31 @@ func BenchmarkCipherDecrypt(b *testing.B) {
 
 // TestCipherConcurrent checks that one Cipher can be used from several
 // goroutines at once with different nonces, as with out-of-order transports
-// that manage nonces themselves.
+// that manage nonces themselves. The expected ciphertexts are built by
+// calling the built-in ciphers as a cipher.AEAD, which some callers rely on,
+// with nonces encoded as the Noise spec defines.
 func TestCipherConcurrent(t *testing.T) {
-	for _, cf := range []CipherFunc{CipherAESGCM, CipherChaChaPoly} {
-		t.Run(cf.CipherName(), func(t *testing.T) {
+	for _, tc := range []struct {
+		cf    CipherFunc
+		order binary.ByteOrder
+	}{
+		{CipherAESGCM, binary.BigEndian},
+		{CipherChaChaPoly, binary.LittleEndian},
+	} {
+		t.Run(tc.cf.CipherName(), func(t *testing.T) {
 			var k [32]byte
-			c := cf.Cipher(k)
+			c := tc.cf.Cipher(k)
+			aead, ok := c.(cipher.AEAD)
+			if !ok {
+				t.Fatal("built-in cipher does not implement cipher.AEAD")
+			}
 			plaintext := []byte("concurrent")
 			const goroutines, perGoroutine = 8, 200
 			want := make([][]byte, goroutines*perGoroutine)
 			for i := range want {
-				want[i] = c.Encrypt(nil, uint64(i), nil, plaintext)
+				var nonce [12]byte
+				tc.order.PutUint64(nonce[4:], uint64(i))
+				want[i] = aead.Seal(nil, nonce[:], plaintext, nil)
 			}
 			var wg sync.WaitGroup
 			errs := make(chan error, goroutines)
@@ -87,9 +103,10 @@ func TestCipherConcurrent(t *testing.T) {
 	}
 }
 
-// TestCipherAllocs checks that the built-in ciphers don't allocate when out
-// has enough capacity, so callers can encrypt and decrypt transport messages
-// without creating garbage.
+// TestCipherAllocs checks that the built-in ciphers don't allocate on every
+// Encrypt and Decrypt when out has enough capacity. It catches a per-call
+// allocation, not an occasional one, such as a nonce buffer that the pool
+// has to replace after a garbage collection.
 func TestCipherAllocs(t *testing.T) {
 	for _, cf := range []CipherFunc{CipherAESGCM, CipherChaChaPoly} {
 		t.Run(cf.CipherName(), func(t *testing.T) {
