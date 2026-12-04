@@ -486,6 +486,8 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 // ErrShortMessage is returned by ReadMessage if a message is not as long as it should be.
 var ErrShortMessage = errors.New("noise: message is too short")
 
+var errReadPSKNotSet = errors.New("noise: cannot receive psk message without psk set")
+
 func (s *HandshakeState) SetPresharedKey(psk []byte) error {
 	if len(psk) != 32 {
 		return errors.New("noise: specification mandates 256-bit preshared keys")
@@ -589,6 +591,13 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			}
 			s.ss.MixKey(dh)
 		case MessagePatternPSK:
+			if len(s.psk) == 0 {
+				s.ss.Rollback()
+				if rsSet {
+					s.rs = nil
+				}
+				return nil, nil, nil, errReadPSKNotSet
+			}
 			s.ss.MixKeyAndHash(s.psk)
 		}
 	}
