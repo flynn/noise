@@ -399,7 +399,7 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
 	}
 	if len(payload) > MaxMsgLen || s.messageLen(len(payload)) > MaxMsgLen {
-		return nil, nil, nil, errMessageTooLong
+		return nil, nil, nil, ErrMessageTooLong
 	}
 
 	var err error
@@ -489,7 +489,12 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 // ErrShortMessage is returned by ReadMessage if a message is not as long as it should be.
 var ErrShortMessage = errors.New("noise: message is too short")
 
-var errMessageTooLong = errors.New("noise: message is too long")
+// ErrMessageTooLong is returned by WriteMessage if the handshake message,
+// including keys and authentication tags, would be longer than MaxMsgLen, and
+// by ReadMessage if the received message is longer than MaxMsgLen. The
+// handshake state is unchanged, so WriteMessage can be repeated with a
+// smaller payload.
+var ErrMessageTooLong = errors.New("noise: message is too long")
 
 // messageLen returns the length of the next handshake message with a payload
 // of payloadLen bytes. NewHandshakeState and WriteMessage limit the static key
@@ -545,7 +550,7 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	}
 
 	if len(message) > MaxMsgLen {
-		return nil, nil, nil, errMessageTooLong
+		return nil, nil, nil, ErrMessageTooLong
 	}
 
 	rsSet := false

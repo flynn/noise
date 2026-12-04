@@ -50,7 +50,7 @@ func TestHandshakeMessageLimit(t *testing.T) {
 
 			maxPayload := MaxMsgLen - tc.overhead
 			_, _, _, err = hsI.WriteMessage(nil, make([]byte, maxPayload+1))
-			assertEqual(t, err, errMessageTooLong)
+			assertEqual(t, err, ErrMessageTooLong)
 
 			// The rejected write must not have changed the handshake state
 			// or generated an ephemeral key.
@@ -61,7 +61,7 @@ func TestHandshakeMessageLimit(t *testing.T) {
 			assertLen(t, msg, MaxMsgLen)
 
 			_, _, _, err = hsR.ReadMessage(nil, append(msg, 0))
-			assertEqual(t, err, errMessageTooLong)
+			assertEqual(t, err, ErrMessageTooLong)
 			res, _, _, err := hsR.ReadMessage(nil, msg)
 			assertNoError(t, err)
 			assertLen(t, res, maxPayload)
@@ -86,7 +86,7 @@ func TestHandshakeMessageLimitStaticKeyLen(t *testing.T) {
 	maxPayload := MaxMsgLen - 32 - len(static.Public)
 
 	_, _, _, err = newHS().WriteMessage(nil, make([]byte, maxPayload+1))
-	assertEqual(t, err, errMessageTooLong)
+	assertEqual(t, err, ErrMessageTooLong)
 	msg, _, _, err := newHS().WriteMessage(nil, make([]byte, maxPayload))
 	assertNoError(t, err)
 	assertLen(t, msg, MaxMsgLen)
