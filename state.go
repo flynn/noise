@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 )
 
 // A CipherState provides symmetric encryption and decryption after a successful
@@ -398,6 +399,11 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	if len(payload) > MaxMsgLen {
 		return nil, nil, nil, errors.New("noise: message is too long")
 	}
+	// Check for a missing PSK before any token changes the handshake state,
+	// so the caller can set it and retry.
+	if len(s.psk) == 0 && slices.Contains(s.messagePatterns[s.msgIdx], MessagePatternPSK) {
+		return nil, nil, nil, errWritePSKNotSet
+	}
 
 	var err error
 	for _, msg := range s.messagePatterns[s.msgIdx] {
@@ -462,9 +468,6 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 			}
 			s.ss.MixKey(dh)
 		case MessagePatternPSK:
-			if len(s.psk) == 0 {
-				return nil, nil, nil, errors.New("noise: cannot send psk message without psk set")
-			}
 			s.ss.MixKeyAndHash(s.psk)
 		}
 	}
@@ -486,7 +489,10 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 // ErrShortMessage is returned by ReadMessage if a message is not as long as it should be.
 var ErrShortMessage = errors.New("noise: message is too short")
 
-var errReadPSKNotSet = errors.New("noise: cannot receive psk message without psk set")
+var (
+	errWritePSKNotSet = errors.New("noise: cannot send psk message without psk set")
+	errReadPSKNotSet  = errors.New("noise: cannot receive psk message without psk set")
+)
 
 func (s *HandshakeState) SetPresharedKey(psk []byte) error {
 	if len(psk) != 32 {
@@ -508,6 +514,12 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	}
 	if s.msgIdx > len(s.messagePatterns)-1 {
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
+	}
+	// Check for a missing PSK before reading any token. Rollback restores only
+	// the chaining key and hash, so the check must come before any token
+	// changes the cipher key or the peer's keys.
+	if len(s.psk) == 0 && slices.Contains(s.messagePatterns[s.msgIdx], MessagePatternPSK) {
+		return nil, nil, nil, errReadPSKNotSet
 	}
 
 	rsSet := false
@@ -591,13 +603,6 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			}
 			s.ss.MixKey(dh)
 		case MessagePatternPSK:
-			if len(s.psk) == 0 {
-				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-				}
-				return nil, nil, nil, errReadPSKNotSet
-			}
 			s.ss.MixKeyAndHash(s.psk)
 		}
 	}
