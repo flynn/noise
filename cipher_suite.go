@@ -3,6 +3,7 @@ package noise
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -13,7 +14,6 @@ import (
 	"golang.org/x/crypto/blake2b"
 	"golang.org/x/crypto/blake2s"
 	"golang.org/x/crypto/chacha20poly1305"
-	"golang.org/x/crypto/curve25519"
 )
 
 // A DHKey is a keypair used for Diffie-Hellman key agreement.
@@ -112,15 +112,27 @@ func (dh25519) GenerateKeypair(rng io.Reader) (DHKey, error) {
 	if _, err := io.ReadFull(rng, privkey); err != nil {
 		return DHKey{}, err
 	}
-	pubkey, err := curve25519.X25519(privkey, curve25519.Basepoint)
+	// The private key is built from bytes read from rng, rather than with
+	// ecdh.Curve.GenerateKey, because GenerateKey may ignore its random source
+	// and callers rely on rng for deterministic keys.
+	key, err := ecdh.X25519().NewPrivateKey(privkey)
 	if err != nil {
 		return DHKey{}, err
 	}
-	return DHKey{Private: privkey, Public: pubkey}, nil
+	return DHKey{Private: privkey, Public: key.PublicKey().Bytes()}, nil
 }
 
 func (dh25519) DH(privkey, pubkey []byte) ([]byte, error) {
-	return curve25519.X25519(privkey, pubkey)
+	priv, err := ecdh.X25519().NewPrivateKey(privkey)
+	if err != nil {
+		return nil, err
+	}
+	pub, err := ecdh.X25519().NewPublicKey(pubkey)
+	if err != nil {
+		return nil, err
+	}
+	// ECDH returns an error if the result is all zeroes (a low-order public key).
+	return priv.ECDH(pub)
 }
 
 func (dh25519) DHLen() int     { return 32 }
