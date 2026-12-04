@@ -266,6 +266,10 @@ type HandshakeState struct {
 	initiator       bool
 	msgIdx          int
 	rng             io.Reader
+
+	// sKey and eKey are s and e ready for DH operations. sKey is set on
+	// first use, and eKey when e is generated or on first use.
+	sKey, eKey dhPrivateKey
 }
 
 // A Config provides the details necessary to process a Noise handshake. It is
@@ -297,11 +301,15 @@ type Config struct {
 	PresharedKeyPlacement int
 
 	// StaticKeypair is this peer's static keypair, required if part of the
-	// handshake.
+	// handshake. Its bytes must not be changed while a handshake uses it. The
+	// handshake may keep the private key in another form, so clearing the
+	// bytes does not remove the key from a handshake that has already used
+	// it.
 	StaticKeypair DHKey
 
 	// EphemeralKeypair is this peer's ephemeral keypair that was provided as
-	// a pre-message in the handshake.
+	// a pre-message in the handshake. As with StaticKeypair, its bytes must
+	// not be changed while a handshake uses it.
 	EphemeralKeypair DHKey
 
 	// PeerStatic is the static public key of the remote peer that was provided
@@ -385,6 +393,30 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 	return hs, nil
 }
 
+// generateEphemeral generates e and keeps it ready for DH operations in eKey.
+func (s *HandshakeState) generateEphemeral() error {
+	e, key, err := generateDH(s.ss.cs, s.rng)
+	if err != nil {
+		return err
+	}
+	s.e, s.eKey = e, key
+	return nil
+}
+
+// dh performs a DH between a local private key and the peer public key pub.
+// key holds the local key ready for DH operations, and is set from priv on
+// first use.
+func (s *HandshakeState) dh(key *dhPrivateKey, priv, pub []byte) ([]byte, error) {
+	if *key == nil {
+		k, err := prepareDH(s.ss.cs, priv)
+		if err != nil {
+			return nil, err
+		}
+		*key = k
+	}
+	return (*key).DH(pub)
+}
+
 // WriteMessage appends a handshake message to out. The message will include the
 // optional payload if provided. If the handshake is completed by the call, two
 // CipherStates will be returned, one is used for encryption of messages to the
@@ -406,11 +438,9 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	for _, msg := range s.messagePatterns[s.msgIdx] {
 		switch msg {
 		case MessagePatternE:
-			e, err := s.ss.cs.GenerateKeypair(s.rng)
-			if err != nil {
+			if err := s.generateEphemeral(); err != nil {
 				return nil, nil, nil, err
 			}
-			s.e = e
 			out = append(out, s.e.Public...)
 			s.ss.MixHash(s.e.Public)
 			if s.willPsk {
@@ -425,20 +455,20 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 				return nil, nil, nil, err
 			}
 		case MessagePatternDHEE:
-			dh, err := s.ss.cs.DH(s.e.Private, s.re)
+			dh, err := s.dh(&s.eKey, s.e.Private, s.re)
 			if err != nil {
 				return nil, nil, nil, err
 			}
 			s.ss.MixKey(dh)
 		case MessagePatternDHES:
 			if s.initiator {
-				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
+				dh, err := s.dh(&s.eKey, s.e.Private, s.rs)
 				if err != nil {
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
 			} else {
-				dh, err := s.ss.cs.DH(s.s.Private, s.re)
+				dh, err := s.dh(&s.sKey, s.s.Private, s.re)
 				if err != nil {
 					return nil, nil, nil, err
 				}
@@ -446,20 +476,20 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 			}
 		case MessagePatternDHSE:
 			if s.initiator {
-				dh, err := s.ss.cs.DH(s.s.Private, s.re)
+				dh, err := s.dh(&s.sKey, s.s.Private, s.re)
 				if err != nil {
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
 			} else {
-				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
+				dh, err := s.dh(&s.eKey, s.e.Private, s.rs)
 				if err != nil {
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
 			}
 		case MessagePatternDHSS:
-			dh, err := s.ss.cs.DH(s.s.Private, s.rs)
+			dh, err := s.dh(&s.sKey, s.s.Private, s.rs)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -594,20 +624,20 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			}
 			message = message[expected:]
 		case MessagePatternDHEE:
-			dh, err := s.ss.cs.DH(s.e.Private, s.re)
+			dh, err := s.dh(&s.eKey, s.e.Private, s.re)
 			if err != nil {
 				return nil, nil, nil, err
 			}
 			s.ss.MixKey(dh)
 		case MessagePatternDHES:
 			if s.initiator {
-				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
+				dh, err := s.dh(&s.eKey, s.e.Private, s.rs)
 				if err != nil {
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
 			} else {
-				dh, err := s.ss.cs.DH(s.s.Private, s.re)
+				dh, err := s.dh(&s.sKey, s.s.Private, s.re)
 				if err != nil {
 					return nil, nil, nil, err
 				}
@@ -615,20 +645,20 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			}
 		case MessagePatternDHSE:
 			if s.initiator {
-				dh, err := s.ss.cs.DH(s.s.Private, s.re)
+				dh, err := s.dh(&s.sKey, s.s.Private, s.re)
 				if err != nil {
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
 			} else {
-				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
+				dh, err := s.dh(&s.eKey, s.e.Private, s.rs)
 				if err != nil {
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
 			}
 		case MessagePatternDHSS:
-			dh, err := s.ss.cs.DH(s.s.Private, s.rs)
+			dh, err := s.dh(&s.sKey, s.s.Private, s.rs)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -683,7 +713,9 @@ func (s *HandshakeState) PeerEphemeral() []byte {
 }
 
 // LocalEphemeral returns the local ephemeral key pair generated during
-// a handshake.
+// a handshake. The returned key shares storage with the handshake and must
+// not be changed. The handshake may keep the private key in another form, so
+// clearing the bytes does not remove the key from the handshake.
 func (s *HandshakeState) LocalEphemeral() DHKey {
 	return s.e
 }
