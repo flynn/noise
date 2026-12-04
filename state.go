@@ -395,7 +395,9 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	if s.msgIdx > len(s.messagePatterns)-1 {
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
 	}
-	if s.messageLen(len(payload)) > MaxMsgLen {
+	// The first check bounds the payload so that adding the keys and tags in
+	// messageLen cannot overflow.
+	if len(payload) > MaxMsgLen || s.messageLen(len(payload)) > MaxMsgLen {
 		return nil, nil, nil, errMessageTooLong
 	}
 
@@ -501,7 +503,9 @@ func (s *HandshakeState) messageLen(payloadLen int) int {
 				hasK = true
 			}
 		case MessagePatternS:
-			n += s.ss.cs.DHLen()
+			// WriteMessage sends the configured static key as is, so count
+			// its actual length rather than DHLen.
+			n += len(s.s.Public)
 			if hasK {
 				n += tagLen
 			}
