@@ -3,6 +3,7 @@ package noise
 import (
 	"crypto/rand"
 	"io"
+	"math"
 	"slices"
 	"testing"
 )
@@ -90,6 +91,25 @@ func TestHandshakeMessageLimitStaticKeyLen(t *testing.T) {
 	msg, _, _, err := newHS().WriteMessage(nil, make([]byte, maxPayload))
 	assertNoError(t, err)
 	assertLen(t, msg, MaxMsgLen)
+}
+
+// TestMessageLenSaturates checks that messageLen stops at MaxMsgLen+1 rather
+// than overflowing, whatever the payload length.
+func TestMessageLenSaturates(t *testing.T) {
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	static, err := cs.GenerateKeypair(nil)
+	assertNoError(t, err)
+	// NK: e, es, then an encrypted payload, so every term is added.
+	hs, err := NewHandshakeState(Config{CipherSuite: cs, Pattern: HandshakeNK, Initiator: true, PeerStatic: static.Public})
+	assertNoError(t, err)
+
+	for _, l := range []int{MaxMsgLen - 48, MaxMsgLen - 47, MaxMsgLen, math.MaxInt - 47, math.MaxInt} {
+		want := l + 48
+		if l > MaxMsgLen-48 {
+			want = MaxMsgLen + 1
+		}
+		assertEqual(t, hs.messageLen(l), want)
+	}
 }
 
 // TestMessageLenMatchesWriteMessage checks the computed length of every message
