@@ -315,6 +315,9 @@ type Config struct {
 
 // NewHandshakeState starts a new handshake using the provided configuration.
 func NewHandshakeState(c Config) (*HandshakeState, error) {
+	if len(c.StaticKeypair.Public) > MaxMsgLen {
+		return nil, errors.New("noise: static public key is longer than the maximum message length")
+	}
 	hs := &HandshakeState{
 		s:               c.StaticKeypair,
 		e:               c.EphemeralKeypair,
@@ -395,7 +398,7 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	if s.msgIdx > len(s.messagePatterns)-1 {
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
 	}
-	if s.messageLen(len(payload)) > MaxMsgLen {
+	if len(payload) > MaxMsgLen || s.messageLen(len(payload)) > MaxMsgLen {
 		return nil, nil, nil, errMessageTooLong
 	}
 
@@ -489,40 +492,32 @@ var ErrShortMessage = errors.New("noise: message is too short")
 var errMessageTooLong = errors.New("noise: message is too long")
 
 // messageLen returns the length of the next handshake message with a payload
-// of payloadLen bytes, or MaxMsgLen+1 if it would be longer than MaxMsgLen.
+// of payloadLen bytes. NewHandshakeState and WriteMessage limit the static key
+// and payload to MaxMsgLen bytes, so the sum cannot overflow.
 func (s *HandshakeState) messageLen(payloadLen int) int {
 	const tagLen = 16
 	n, hasK := 0, s.ss.hasK
-	// add stops counting once the limit is passed, so the sum cannot
-	// overflow however long the payload or configured keys are.
-	add := func(l int) {
-		if l > MaxMsgLen-n {
-			n = MaxMsgLen + 1
-		} else {
-			n += l
-		}
-	}
 	for _, t := range s.messagePatterns[s.msgIdx] {
 		switch t {
 		case MessagePatternE:
-			add(s.ss.cs.DHLen())
+			n += s.ss.cs.DHLen()
 			if s.willPsk {
 				hasK = true
 			}
 		case MessagePatternS:
 			// WriteMessage sends the configured static key as is, so count
 			// its actual length rather than DHLen.
-			add(len(s.s.Public))
+			n += len(s.s.Public)
 			if hasK {
-				add(tagLen)
+				n += tagLen
 			}
 		case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS, MessagePatternPSK:
 			hasK = true
 		}
 	}
-	add(payloadLen)
+	n += payloadLen
 	if hasK {
-		add(tagLen)
+		n += tagLen
 	}
 	return n
 }
