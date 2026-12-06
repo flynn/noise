@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -37,6 +38,36 @@ type DHFunc interface {
 
 	// DHName is the name of the DH function.
 	DHName() string
+}
+
+// A KEMKey is a keypair used for key encapsulation.
+type KEMKey struct {
+	Private []byte
+	Public  []byte
+}
+
+// A KEMFunc implements a key encapsulation mechanism.
+type KEMFunc interface {
+	// GenerateKEMKeypair generates a new keypair using random as a source of
+	// entropy. Spec: GENERATE_KEM_KEYPAIR().
+	GenerateKEMKeypair(random io.Reader) (KEMKey, error)
+
+	// Encapsulate generates a shared secret and its ciphertext for the
+	// provided public key. Spec: GENERATE_KEM_CIPHERTEXT(public_key).
+	Encapsulate(pubkey []byte) (sharedSecret, ciphertext []byte, err error)
+
+	// Decapsulate recovers the shared secret from the ciphertext using the
+	// private key. Spec: KEM(key_pair, ciphertext).
+	Decapsulate(privkey, ciphertext []byte) (sharedSecret []byte, err error)
+
+	// KEMPublicKeyLen is the size of a public key. Spec: KEMPUBLICKEYLEN.
+	KEMPublicKeyLen() int
+
+	// KEMCiphertextLen is the size of a ciphertext. Spec: KEMCIPHERTEXTLEN.
+	KEMCiphertextLen() int
+
+	// KEMName is the name of the KEM.
+	KEMName() string
 }
 
 // A HashFunc implements a cryptographic hash function.
@@ -79,6 +110,17 @@ type CipherSuite interface {
 	Name() []byte
 }
 
+// A KEMCipherSuite is a CipherSuite extended with a KEM.
+type KEMCipherSuite interface {
+	CipherSuite
+	KEMFunc
+}
+
+type kemCipherSuite struct {
+	CipherSuite
+	KEMFunc
+}
+
 // NewCipherSuite returns a CipherSuite constructed from the specified
 // primitives.
 func NewCipherSuite(dh DHFunc, c CipherFunc, h HashFunc) CipherSuite {
@@ -87,6 +129,20 @@ func NewCipherSuite(dh DHFunc, c CipherFunc, h HashFunc) CipherSuite {
 		CipherFunc: c,
 		HashFunc:   h,
 		name:       []byte(dh.DHName() + "_" + c.CipherName() + "_" + h.HashName()),
+	}
+}
+
+func NewKEMCipherSuite(dh DHFunc, kem KEMFunc, c CipherFunc, h HashFunc) KEMCipherSuite {
+	return kemCipherSuite{
+		CipherSuite: ciphersuite{
+			name: []byte(
+				dh.DHName() + "+" + kem.KEMName() + "_" + c.CipherName() + "_" + h.HashName(),
+			),
+			DHFunc:     dh,
+			CipherFunc: c,
+			HashFunc:   h,
+		},
+		KEMFunc: kem,
 	}
 }
 
@@ -234,3 +290,55 @@ func blake2sNew() hash.Hash {
 
 // HashBLAKE2s is the BLAKE2s hash function.
 var HashBLAKE2s HashFunc = hashFn{blake2sNew, "BLAKE2s"}
+
+// KEMMLKEM768 is the ML-KEM-768 key encapsulation mechanism (FIPS 203).
+var KEMMLKEM768 KEMFunc = mlkem768{}
+
+type mlkem768 struct{}
+
+func (mlkem768) GenerateKEMKeypair(random io.Reader) (KEMKey, error) {
+	if random == nil {
+		random = rand.Reader
+	}
+	seed := make([]byte, mlkem.SeedSize)
+	if _, err := io.ReadFull(random, seed); err != nil {
+		return KEMKey{}, err
+	}
+	dk, err := mlkem.NewDecapsulationKey768(seed)
+	if err != nil {
+		return KEMKey{}, err
+	}
+	return KEMKey{
+		Public:  dk.EncapsulationKey().Bytes(),
+		Private: seed,
+	}, nil
+}
+
+func (mlkem768) Encapsulate(pubkey []byte) (sharedSecret, ciphertext []byte, err error) {
+	ek, err := mlkem.NewEncapsulationKey768(pubkey)
+	if err != nil {
+		return nil, nil, err
+	}
+	sharedSecret, ciphertext = ek.Encapsulate()
+	return sharedSecret, ciphertext, nil
+}
+
+func (mlkem768) Decapsulate(privkey, ciphertext []byte) (sharedSecret []byte, err error) {
+	dk, err := mlkem.NewDecapsulationKey768(privkey)
+	if err != nil {
+		return nil, err
+	}
+	return dk.Decapsulate(ciphertext)
+}
+
+func (mlkem768) KEMPublicKeyLen() int {
+	return mlkem.EncapsulationKeySize768
+}
+
+func (mlkem768) KEMCiphertextLen() int {
+	return mlkem.CiphertextSize768
+}
+
+func (mlkem768) KEMName() string {
+	return "MLKEM768"
+}

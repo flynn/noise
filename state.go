@@ -245,6 +245,8 @@ const (
 	MessagePatternDHSE
 	MessagePatternDHSS
 	MessagePatternPSK
+	MessagePatternE1
+	MessagePatternEKEM1
 )
 
 // MaxMsgLen is the maximum number of bytes that can be sent in a single Noise
@@ -266,6 +268,8 @@ type HandshakeState struct {
 	initiator       bool
 	msgIdx          int
 	rng             io.Reader
+	e1              KEMKey // local KEM keypair
+	re1             []byte // remote KEM public key
 }
 
 // A Config provides the details necessary to process a Noise handshake. It is
@@ -276,6 +280,9 @@ type Config struct {
 
 	// Random is the source for cryptographically appropriate random bytes. If
 	// zero, it is automatically configured.
+	//
+	// ML-KEM encapsulation always uses
+	// the system source, because crypto/mlkem accepts no other.
 	Random io.Reader
 
 	// Pattern is the pattern for the handshake.
@@ -336,6 +343,14 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 	}
 	hs.ss.cs = c.CipherSuite
 
+	_, isKEMSuite := c.CipherSuite.(KEMCipherSuite)
+	if usesKEM(c.Pattern) != isKEMSuite {
+		return nil, errors.New("noise: pattern and cipher suite disagree on KEM")
+	}
+	if isKEMSuite && (len(c.PresharedKey) > 0 || c.PresharedKeyPlacement >= 2) {
+		return nil, errors.New("noise: hfs with psk is not supported")
+	}
+
 	pskModifier := ""
 	// NB: for psk{0,1} we must have preshared key set in configuration as its needed in the first
 	// message. For psk{2+} we may not know the correct psk yet so it might not be set.
@@ -383,6 +398,17 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 		}
 	}
 	return hs, nil
+}
+
+func usesKEM(p HandshakePattern) bool {
+	for _, msg := range p.Messages {
+		for _, t := range msg {
+			if t == MessagePatternE1 || t == MessagePatternEKEM1 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // WriteMessage appends a handshake message to out. The message will include the
@@ -469,6 +495,30 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 				return nil, nil, nil, errors.New("noise: cannot send psk message without psk set")
 			}
 			s.ss.MixKeyAndHash(s.psk)
+		case MessagePatternE1:
+			kem := s.ss.cs.(KEMFunc)
+			e1, err := kem.GenerateKEMKeypair(s.rng)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			s.e1 = e1
+			out, err = s.ss.EncryptAndHash(out, s.e1.Public)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+		case MessagePatternEKEM1:
+			kem := s.ss.cs.(KEMFunc)
+			secret, ct, err := kem.Encapsulate(s.re1)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			out, err = s.ss.EncryptAndHash(out, ct)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			s.ss.MixKey(secret)
+		default:
+			return nil, nil, nil, fmt.Errorf("noise: unknown message pattern %d", msg)
 		}
 	}
 	s.shouldWrite = false
@@ -518,6 +568,17 @@ func (s *HandshakeState) messageLen(payloadLen int) int {
 			}
 		case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS, MessagePatternPSK:
 			hasK = true
+		case MessagePatternE1:
+			n += s.ss.cs.(KEMFunc).KEMPublicKeyLen()
+			if hasK {
+				n += tagLen
+			}
+		case MessagePatternEKEM1:
+			n += s.ss.cs.(KEMFunc).KEMCiphertextLen()
+			if hasK {
+				n += tagLen
+			}
+			hasK = true
 		}
 	}
 	n += payloadLen
@@ -555,6 +616,8 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 
 	rsSet := false
 	s.ss.Checkpoint()
+
+	var ekem1Read bool
 
 	var err error
 	for _, msg := range s.messagePatterns[s.msgIdx] {
@@ -635,6 +698,45 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			s.ss.MixKey(dh)
 		case MessagePatternPSK:
 			s.ss.MixKeyAndHash(s.psk)
+		case MessagePatternE1:
+			kem := s.ss.cs.(KEMFunc)
+			expected := kem.KEMPublicKeyLen()
+			if s.ss.hasK {
+				expected += 16
+			}
+			if len(message) < expected {
+				return nil, nil, nil, ErrShortMessage
+			}
+			s.re1, err = s.ss.DecryptAndHash(nil, message[:expected])
+			if err != nil {
+				s.ss.Rollback()
+				s.re1 = nil
+				return nil, nil, nil, err
+			}
+			message = message[expected:]
+		case MessagePatternEKEM1:
+			kem := s.ss.cs.(KEMFunc)
+			expected := kem.KEMCiphertextLen()
+			if s.ss.hasK {
+				expected += 16
+			}
+			if len(message) < expected {
+				return nil, nil, nil, ErrShortMessage
+			}
+			ct, err := s.ss.DecryptAndHash(nil, message[:expected])
+			if err != nil {
+				s.ss.Rollback()
+				return nil, nil, nil, err
+			}
+			secret, err := kem.Decapsulate(s.e1.Private, ct)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			s.ss.MixKey(secret)
+			ekem1Read = true
+			message = message[expected:]
+		default:
+			return nil, nil, nil, fmt.Errorf("noise: unknown message pattern %d", msg)
 		}
 	}
 	out, err = s.ss.DecryptAndHash(out, message)
@@ -644,6 +746,10 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			s.rs = nil
 		}
 		return nil, nil, nil, err
+	}
+	if ekem1Read {
+		clear(s.e1.Private)
+		s.e1 = KEMKey{}
 	}
 	s.shouldWrite = true
 	s.msgIdx++

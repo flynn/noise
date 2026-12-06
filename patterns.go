@@ -89,6 +89,15 @@ var HandshakeIK = HandshakePattern{
 	},
 }
 
+var HandshakeIKhfs = HandshakePattern{
+	Name:                 "IKhfs",
+	ResponderPreMessages: []MessagePattern{MessagePatternS},
+	Messages: [][]MessagePattern{
+		{MessagePatternE, MessagePatternDHES, MessagePatternE1, MessagePatternS, MessagePatternDHSS},
+		{MessagePatternE, MessagePatternDHEE, MessagePatternEKEM1, MessagePatternDHSE},
+	},
+}
+
 var HandshakeXX = HandshakePattern{
 	Name: "XX",
 	Messages: [][]MessagePattern{
