@@ -131,6 +131,26 @@ func TestIKhfsReleasesKEMPrivateKey(t *testing.T) {
 	assertKEMKeyReleased(t, hsI.e1)
 }
 
+func TestIKhfsLocalKEMEphemeral(t *testing.T) {
+	hsI, hsR := newIKhfsPair(t)
+	assertKEMKeyReleased(t, hsI.LocalKEMEphemeral())
+
+	msg, _, _, err := hsI.WriteMessage(nil, nil)
+	assertNoError(t, err)
+	k := hsI.LocalKEMEphemeral()
+	assertLen(t, k.Private, 64)
+	assertLen(t, k.Public, KEMMLKEM768.KEMPublicKeyLen())
+
+	// The returned key shares memory with the handshake state, so a caller
+	// that abandons the handshake can wipe the seed.
+	clear(k.Private)
+	assertBytes(t, hsI.e1.Private, make([]byte, 64))
+
+	_, _, _, err = hsR.ReadMessage(nil, msg)
+	assertNoError(t, err)
+	assertKEMKeyReleased(t, hsR.LocalKEMEphemeral())
+}
+
 func TestIKhfsRejectsTamperedKEMPublicKey(t *testing.T) {
 	hsI, hsR := newIKhfsPair(t)
 

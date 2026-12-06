@@ -793,3 +793,9 @@ func (s *HandshakeState) PeerEphemeral() []byte {
 func (s *HandshakeState) LocalEphemeral() DHKey {
 	return s.e
 }
+
+// LocalEphemeral returns the local ephemeral KEM key pair generated during
+// a handshake.
+func (s *HandshakeState) LocalKEMEphemeral() KEMKey {
+	return s.e1
+}
