@@ -264,6 +264,7 @@ type HandshakeState struct {
 	willPsk         bool   // indicates if preshared key will be used (even if not yet set)
 	messagePatterns [][]MessagePattern
 	shouldWrite     bool
+	failed          bool
 	initiator       bool
 	msgIdx          int
 	rng             io.Reader
@@ -399,8 +400,12 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 // CipherStates will be returned, one is used for encryption of messages to the
 // remote peer, the other is used for decryption of messages from the remote
 // peer. It is an error to call this method out of sync with the handshake
-// pattern.
+// pattern. A failure during message processing makes the handshake unusable;
+// an oversized payload or out-of-turn call does not.
 func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState, *CipherState, error) {
+	if s.failed {
+		return nil, nil, nil, ErrHandshakeFailed
+	}
 	if !s.shouldWrite {
 		return nil, nil, nil, errors.New("noise: unexpected call to WriteMessage should be ReadMessage")
 	}
@@ -411,7 +416,9 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 		return nil, nil, nil, ErrMessageTooLong
 	}
 
-	return s.writeMessage(out, payload)
+	out, cs1, cs2, err := s.writeMessage(out, payload)
+	s.failed = err != nil
+	return out, cs1, cs2, err
 }
 
 func (s *HandshakeState) writeMessage(out, payload []byte) ([]byte, *CipherState, *CipherState, error) {
@@ -476,6 +483,10 @@ var ErrShortMessage = errors.New("noise: message is too short")
 // handshake state is unchanged, so WriteMessage can be repeated with a
 // smaller payload.
 var ErrMessageTooLong = errors.New("noise: message is too long")
+
+// ErrHandshakeFailed is returned on subsequent reads and writes after a
+// handshake write failed during processing.
+var ErrHandshakeFailed = errors.New("noise: handshake has failed")
 
 func (s *HandshakeState) mixDH(token MessagePattern) error {
 	// The token names order the initiator's key before the responder's.
@@ -572,6 +583,9 @@ func (s *HandshakeState) SetPresharedKey(psk []byte) error {
 // the other is used for decryption of messages from the remote peer. It is an
 // error to call this method out of sync with the handshake pattern.
 func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState, *CipherState, error) {
+	if s.failed {
+		return nil, nil, nil, ErrHandshakeFailed
+	}
 	if s.shouldWrite {
 		return nil, nil, nil, errors.New("noise: unexpected call to ReadMessage should be WriteMessage")
 	}
@@ -663,9 +677,13 @@ func (s *HandshakeState) ChannelBinding() []byte {
 }
 
 // PeerStatic returns the static key provided by the remote peer during
-// a handshake. It is an error to call this method if a handshake message
-// containing a static key has not been read.
+// a handshake. It returns nil if the handshake has failed. It is an error
+// to call this method before a handshake message containing a static key
+// has been read.
 func (s *HandshakeState) PeerStatic() []byte {
+	if s.failed {
+		return nil
+	}
 	return s.rs
 }
 
