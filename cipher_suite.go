@@ -33,7 +33,8 @@ type DHFunc interface {
 	// public keys and returns the result.
 	DH(privkey, pubkey []byte) ([]byte, error)
 
-	// DHLen is the number of bytes returned by DH.
+	// DHLen returns the length in bytes of an encoded public key.
+	// A successful call to DH returns a shared secret of that same length.
 	DHLen() int
 
 	// DHName is the name of the DH function.
