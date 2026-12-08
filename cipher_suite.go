@@ -127,6 +127,16 @@ type ciphersuite struct {
 func (s ciphersuite) Name() []byte { return s.name }
 
 // DH25519 is the Curve25519 ECDH function.
+//
+// Deprecated: Migrate to an ML-KEM handshake with [NewKEMHandshakeState]
+// as soon as possible. If ML-KEM cannot be deployed yet, use [P384] or [P521]
+// as a classical stopgap. Neither curve provides post-quantum protection.
+// The December 2026 [NSA advisory] flags ECDH curves other than P-384 and
+// P-521 for review. The accompanying [NSA statement] cites recent discoveries
+// affecting deployed cryptography in addition to the quantum threat.
+//
+// [NSA advisory]: https://media.defense.gov/2026/Dec/01/2004039413/-1/-1/0/CSA_Immediate_Actions_Push_Toward_PQC.PDF
+// [NSA statement]: https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/
 var DH25519 DHFunc = dh25519{}
 
 type dh25519 struct{}
