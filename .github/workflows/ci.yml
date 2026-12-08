@@ -16,6 +16,12 @@ jobs:
       fail-fast: false
       matrix:
         go: ['1.24.x', '1.25.x', '1.26.x', '1.27.x']
+        # Vector replay requires crypto/mlkem/mlkemtest (Go 1.26+).
+        include:
+          - go: '1.24.x'
+            skip-vector-replay: true
+          - go: '1.25.x'
+            skip-vector-replay: true
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -25,6 +31,11 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test -race ./...
+      - name: Test with vector replay enabled
+        if: ${{ !matrix.skip-vector-replay }}
+        run: |
+          go vet -tags=noise_test_vectors ./...
+          go test -race -tags=noise_test_vectors ./...
 
   lint:
     runs-on: ubuntu-latest
