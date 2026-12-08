@@ -3,6 +3,8 @@ package noise
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"math"
 	"testing"
 )
@@ -500,90 +502,462 @@ func Test_XXpsk0(t *testing.T) {
 	assertBytes(t, msg, expected)
 }
 
-func TestHandshakeRollback(t *testing.T) {
-	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA512)
-	rngI := new(RandomInc)
-	rngR := new(RandomInc)
-	*rngR = 1
-
-	hsI, _ := NewHandshakeState(Config{
-		CipherSuite: cs,
-		Random:      rngI,
-		Pattern:     HandshakeNN,
-		Initiator:   true,
-	})
-	hsR, _ := NewHandshakeState(Config{
-		CipherSuite: cs,
-		Random:      rngR,
-		Pattern:     HandshakeNN,
-		Initiator:   false,
-	})
-
-	msg, _, _, _ := hsI.WriteMessage(nil, []byte("abc"))
-	assertLen(t, msg, 35)
-	res, _, _, err := hsR.ReadMessage(nil, msg)
-	assertNoError(t, err)
-	assertEqual(t, string(res), "abc")
-
-	msg, _, _, _ = hsR.WriteMessage(nil, []byte("defg"))
-	assertLen(t, msg, 52)
-	prev := msg[1]
-	msg[1] = msg[1] + 1
-	_, _, _, err = hsI.ReadMessage(nil, msg)
-	assertError(t, err)
-	msg[1] = prev
-	res, _, _, err = hsI.ReadMessage(nil, msg)
-	assertNoError(t, err)
-	assertEqual(t, string(res), "defg")
-
-	expected, _ := hex.DecodeString("07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c5e4dc9545d41b3280f4586a5481829e1e24ec5a0")
-	assertBytes(t, msg, expected)
+// readerView is everything a caller can observe about a handshake between
+// messages, apart from the cipher states returned at the end.
+type readerView struct {
+	index         int
+	peerStatic    []byte
+	peerEphemeral []byte
+	binding       []byte
 }
 
-func TestHandshakeRollback_rs(t *testing.T) {
+func viewHandshake(hs *HandshakeState) readerView {
+	return readerView{
+		index:         hs.MessageIndex(),
+		peerStatic:    bytes.Clone(hs.PeerStatic()),
+		peerEphemeral: bytes.Clone(hs.PeerEphemeral()),
+		binding:       bytes.Clone(hs.ChannelBinding()),
+	}
+}
+
+func assertSameView(t *testing.T, label string, got, want readerView) {
+	t.Helper()
+	if got.index != want.index {
+		t.Fatalf("%s: message index %d, want %d", label, got.index, want.index)
+	}
+	if !bytes.Equal(got.peerStatic, want.peerStatic) {
+		t.Fatalf("%s: peer static %x, want %x", label, got.peerStatic, want.peerStatic)
+	}
+	if !bytes.Equal(got.peerEphemeral, want.peerEphemeral) {
+		t.Fatalf("%s: peer ephemeral %x, want %x", label, got.peerEphemeral, want.peerEphemeral)
+	}
+	if !bytes.Equal(got.binding, want.binding) {
+		t.Fatalf("%s: channel binding %x, want %x", label, got.binding, want.binding)
+	}
+}
+
+// rejectionCause returns the first error in err's tree that does not itself
+// report ErrHandshakeMessageRejected, or nil if the rejection has no cause.
+func rejectionCause(err error) error {
+	if err == nil || !errors.Is(err, ErrHandshakeMessageRejected) {
+		return err
+	}
+	switch u := err.(type) {
+	case interface{ Unwrap() error }:
+		return rejectionCause(u.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, e := range u.Unwrap() {
+			if c := rejectionCause(e); c != nil {
+				return c
+			}
+		}
+	}
+	return nil
+}
+
+// authFailure returns the error c reports for a ciphertext that does not
+// authenticate.
+func authFailure(t *testing.T, c CipherFunc) error {
+	t.Helper()
+	_, err := c.Cipher([32]byte{}).Decrypt(nil, 0, nil, make([]byte, 16))
+	if err == nil {
+		t.Fatalf("%s accepted an all-zero tag", c.CipherName())
+	}
+	return err
+}
+
+// assertReadRejected checks that hs rejects msg without returning a payload
+// or cipher states, without writing anywhere in the output buffer's capacity,
+// and without changing the handshake view except for an optional fallback
+// ephemeral. A non-nil cause must be reachable from the returned error.
+func assertReadRejected(t *testing.T, label string, hs *HandshakeState, msg []byte, cause error, fallback ...[]byte) {
+	t.Helper()
+	before := viewHandshake(hs)
+	if len(fallback) != 0 {
+		before.peerEphemeral = fallback[0]
+	}
+	committedEphemeral := bytes.Clone(hs.re)
+	const kept = "kept"
+	out := make([]byte, len(kept), len(kept)+len(msg)+64)
+	copy(out, kept)
+	full := out[:cap(out)]
+	for i := len(kept); i < len(full); i++ {
+		full[i] = 0xa5
+	}
+	wantFull := bytes.Clone(full)
+
+	payload, cs1, cs2, err := hs.ReadMessage(out, msg)
+	if !errors.Is(err, ErrHandshakeMessageRejected) {
+		t.Fatalf("%s: got %v, want ErrHandshakeMessageRejected", label, err)
+	}
+	if errors.Is(err, ErrHandshakeFailed) {
+		t.Fatalf("%s: rejected message reported as a failed handshake: %v", label, err)
+	}
+	if err != ErrShortMessage && rejectionCause(err) == nil {
+		t.Fatalf("%s: rejection %q does not carry its cause", label, err)
+	}
+	if cause != nil && !errors.Is(err, cause) {
+		t.Fatalf("%s: got %v, want cause %v", label, err, cause)
+	}
+	if payload != nil || cs1 != nil || cs2 != nil {
+		t.Fatalf("%s: rejected message returned payload %x and cipher states %v, %v", label, payload, cs1, cs2)
+	}
+	if !bytes.Equal(full, wantFull) {
+		t.Fatalf("%s: rejected message wrote to the output buffer:\ngot  %x\nwant %x", label, full, wantFull)
+	}
+	assertSameView(t, label+": after rejection", viewHandshake(hs), before)
+	assertBytes(t, hs.re, committedEphemeral)
+}
+
+// rejectedRead alters a copy of a genuine handshake message.
+type rejectedRead struct {
+	name  string
+	alter func(msg []byte) []byte
+	cause error // nil accepts any cause
+}
+
+// flipByte flips one bit at i, counting from the end when i is negative.
+func flipByte(i int) func([]byte) []byte {
+	return func(m []byte) []byte {
+		j := i
+		if j < 0 {
+			j += len(m)
+		}
+		m[j] ^= 1
+		return m
+	}
+}
+
+func truncate(n int) func([]byte) []byte {
+	return func(m []byte) []byte { return m[:len(m)-n] }
+}
+
+// runRejectedReads drives two identically configured, deterministic
+// handshakes in lockstep. At message step, the first handshake's reader
+// rejects each altered message and then reads the genuine one; the second
+// handshake never sees the altered messages. Afterwards both must agree on
+// payloads, peer keys, channel binding and transport keys. It returns the
+// genuine messages.
+func runRejectedReads(t *testing.T, newPair func(*testing.T) (*HandshakeState, *HandshakeState), payloads [][]byte, step int, rejected ...rejectedRead) [][]byte {
+	t.Helper()
+	subI, subR := newPair(t)
+	ctlI, ctlR := newPair(t)
+	var msgs [][]byte
+	for i, payload := range payloads {
+		w, r, cw, cr := subI, subR, ctlI, ctlR
+		if i%2 == 1 {
+			w, r, cw, cr = subR, subI, ctlR, ctlI
+		}
+		msg, w1, w2, err := w.WriteMessage(nil, payload)
+		assertNoError(t, err)
+		ctlMsg, _, _, err := cw.WriteMessage(nil, payload)
+		assertNoError(t, err)
+		if !bytes.Equal(msg, ctlMsg) {
+			t.Fatalf("message %d: control handshake wrote different bytes; the test configuration is not deterministic", i)
+		}
+		msgs = append(msgs, msg)
+
+		if i == step {
+			for _, rr := range rejected {
+				bad := rr.alter(bytes.Clone(msg))
+				if bytes.Equal(bad, msg) {
+					t.Fatalf("%s: altered message equals the genuine one", rr.name)
+				}
+				assertReadRejected(t, rr.name, r, bad, rr.cause)
+			}
+		}
+
+		got, r1, r2, err := r.ReadMessage(nil, msg)
+		if err != nil {
+			t.Fatalf("message %d: genuine message after rejection: %v", i, err)
+		}
+		ctlGot, c1, c2, err := cr.ReadMessage(nil, msg)
+		assertNoError(t, err)
+		assertBytes(t, got, payload)
+		assertBytes(t, ctlGot, payload)
+		label := fmt.Sprintf("message %d", i)
+		assertSameView(t, label, viewHandshake(r), viewHandshake(cr))
+		if !bytes.Equal(r.ChannelBinding(), w.ChannelBinding()) {
+			t.Fatalf("%s: reader and writer channel bindings differ", label)
+		}
+
+		if i < len(payloads)-1 {
+			if r1 != nil || r2 != nil || w1 != nil || w2 != nil {
+				t.Fatalf("%s: handshake completed early", label)
+			}
+			continue
+		}
+		if r1 == nil || r2 == nil || c1 == nil || c2 == nil || w1 == nil || w2 == nil {
+			t.Fatalf("%s: final message did not return cipher states", label)
+		}
+		assertTransport(t, [2]*CipherState{r1, r2}, [2]*CipherState{c1, c2}, [2]*CipherState{w1, w2})
+	}
+	return msgs
+}
+
+// assertTransport checks that got encrypts exactly like control and that
+// peer can decrypt the result.
+func assertTransport(t *testing.T, got, control, peer [2]*CipherState) {
+	t.Helper()
+	plaintext := []byte("transport")
+	for j := range got {
+		ct, err := got[j].Encrypt(nil, nil, plaintext)
+		assertNoError(t, err)
+		ctlCT, err := control[j].Encrypt(nil, nil, plaintext)
+		assertNoError(t, err)
+		if !bytes.Equal(ct, ctlCT) {
+			t.Fatalf("cipher state %d differs from the control handshake", j)
+		}
+		pt, err := peer[j].Decrypt(nil, nil, ct)
+		if err != nil {
+			t.Fatalf("cipher state %d: peer cannot decrypt: %v", j, err)
+		}
+		assertBytes(t, pt, plaintext)
+	}
+}
+
+func TestHandshakeRejectedReadNN(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA512)
-	rngI := new(RandomInc)
-	rngR := new(RandomInc)
+	newPair := func(t *testing.T) (*HandshakeState, *HandshakeState) {
+		rngI, rngR := new(RandomInc), new(RandomInc)
+		*rngR = 1
+		hsI, err := NewHandshakeState(Config{CipherSuite: cs, Random: rngI, Pattern: HandshakeNN, Initiator: true})
+		assertNoError(t, err)
+		hsR, err := NewHandshakeState(Config{CipherSuite: cs, Random: rngR, Pattern: HandshakeNN})
+		assertNoError(t, err)
+		return hsI, hsR
+	}
+	auth := authFailure(t, CipherAESGCM)
 
-	staticI, _ := cs.GenerateKeypair(rngI)
-	staticR, _ := cs.GenerateKeypair(rngR)
+	// <- e, ee: the initiator has no peer ephemeral before this message, and
+	// must still have none after each rejection. Rejections are repeated
+	// before the genuine message is read.
+	msgs := runRejectedReads(t, newPair, [][]byte{[]byte("abc"), []byte("defg")}, 1,
+		rejectedRead{"payload tag", flipByte(-1), auth},
+		rejectedRead{"ephemeral key", flipByte(0), auth},
+		rejectedRead{"truncated by one byte", truncate(1), auth},
+		rejectedRead{"truncated to the minimum length", truncate(len("defg")), auth},
+	)
+	expected, _ := hex.DecodeString("07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c5e4dc9545d41b3280f4586a5481829e1e24ec5a0")
+	assertBytes(t, msgs[1], expected)
+}
 
-	*rngR = 1
-
-	hsI, _ := NewHandshakeState(Config{
-		CipherSuite:   cs,
-		Random:        rngI,
-		Pattern:       HandshakeIX,
-		Initiator:     true,
-		StaticKeypair: staticI,
-	})
-	hsR, _ := NewHandshakeState(Config{
-		CipherSuite:   cs,
-		Random:        rngR,
-		Pattern:       HandshakeIX,
-		Initiator:     false,
-		StaticKeypair: staticR,
-	})
-
-	msg, _, _, _ := hsI.WriteMessage(nil, []byte("abc"))
-	assertLen(t, msg, 67)
-	res, _, _, err := hsR.ReadMessage(nil, msg)
-	assertNoError(t, err)
-	assertEqual(t, string(res), "abc")
-
-	msg, _, _, _ = hsR.WriteMessage(nil, []byte("defg"))
-	assertLen(t, msg, 100)
-	prev := msg[1]
-	msg[1] = msg[1] + 1
-	_, _, _, err = hsI.ReadMessage(nil, msg)
-	assertError(t, err)
-	msg[1] = prev
-	res, _, _, err = hsI.ReadMessage(nil, msg)
-	assertNoError(t, err)
-	assertEqual(t, string(res), "defg")
-
+func TestHandshakeRejectedReadIX(t *testing.T) {
+	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA512)
+	newPair := func(t *testing.T) (*HandshakeState, *HandshakeState) {
+		rngI, rngR := new(RandomInc), new(RandomInc)
+		staticI, err := cs.GenerateKeypair(rngI)
+		assertNoError(t, err)
+		staticR, err := cs.GenerateKeypair(rngR)
+		assertNoError(t, err)
+		*rngR = 1
+		hsI, err := NewHandshakeState(Config{CipherSuite: cs, Random: rngI, Pattern: HandshakeIX, Initiator: true, StaticKeypair: staticI})
+		assertNoError(t, err)
+		hsR, err := NewHandshakeState(Config{CipherSuite: cs, Random: rngR, Pattern: HandshakeIX, StaticKeypair: staticR})
+		assertNoError(t, err)
+		return hsI, hsR
+	}
+	auth := authFailure(t, CipherAESGCM)
+	payloads := [][]byte{[]byte("abc"), []byte("defg")}
 	expected, _ := hex.DecodeString("07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7cf66fc41515606de81af64a5364fbc0b2cbd71e0837ea590b72b77ae2caaaa93bc19c167c28236a18e0737d395fe95083e41da26a30a8062faf92ed05bbdc36db2369f19b")
-	assertBytes(t, msg, expected)
+
+	// <- e, ee, se, s, es: a clear ephemeral key (0:32), the encrypted static
+	// key (32:80), then the encrypted payload. Every truncation keeps the
+	// message at or above the minimum length for this step, and every
+	// corruption keeps its length.
+	for _, rr := range []rejectedRead{
+		{"truncated by one byte", truncate(1), auth},
+		{"truncated to the minimum length", truncate(len("defg")), auth},
+		{"ephemeral key", flipByte(0), auth},
+		{"static key", flipByte(40), auth},
+		{"payload after a valid static key", flipByte(80), auth},
+		{"payload tag", flipByte(-1), auth},
+	} {
+		t.Run(rr.name, func(t *testing.T) {
+			msgs := runRejectedReads(t, newPair, payloads, 1, rr)
+			assertBytes(t, msgs[1], expected)
+		})
+	}
+}
+
+type failingHandshakeDH struct {
+	DHFunc
+	err error
+}
+
+func (d failingHandshakeDH) DH(_, _ []byte) ([]byte, error) { return nil, d.err }
+
+type failingHandshakeCipher struct {
+	Cipher
+	err error
+}
+
+func (c failingHandshakeCipher) Decrypt(_ []byte, _ uint64, _, _ []byte) ([]byte, error) {
+	return nil, c.err
+}
+
+func TestHandshakeReadRejectsProviderPeerDHError(t *testing.T) {
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	key, err := cs.GenerateKeypair(nil)
+	assertNoError(t, err)
+	i, err := NewHandshakeState(Config{CipherSuite: cs, Pattern: HandshakeNK, Initiator: true, PeerStatic: key.Public})
+	assertNoError(t, err)
+	msg, _, _, err := i.WriteMessage(nil, nil)
+	assertNoError(t, err)
+
+	cause := errors.New("invalid peer point")
+	peerErr := &PeerDHError{Err: cause}
+	providerErr := fmt.Errorf("custom DH: %w", peerErr)
+	suite := NewCipherSuite(failingHandshakeDH{DH25519, providerErr}, CipherChaChaPoly, HashSHA256)
+	r, err := NewHandshakeState(Config{CipherSuite: suite, Pattern: HandshakeNK, StaticKeypair: key})
+	assertNoError(t, err)
+	before := viewHandshake(r)
+	_, _, _, err = r.ReadMessage(nil, msg)
+	var got *PeerDHError
+	if !errors.Is(err, ErrHandshakeMessageRejected) || !errors.Is(err, cause) || !errors.As(err, &got) || got != peerErr {
+		t.Fatalf("expected rejected message with the provider's peer error and cause, got %v", err)
+	}
+	assertSameView(t, "peer DH failure", viewHandshake(r), before)
+}
+
+func TestHandshakeReadKeepsLocalErrorsDistinct(t *testing.T) {
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	key, err := cs.GenerateKeypair(nil)
+	assertNoError(t, err)
+	i, err := NewHandshakeState(Config{CipherSuite: cs, Pattern: HandshakeNK, Initiator: true, PeerStatic: key.Public})
+	assertNoError(t, err)
+	msg, _, _, err := i.WriteMessage(nil, nil)
+	assertNoError(t, err)
+
+	providerErr := errors.New("provider unavailable")
+	badKey := DHKey{Public: key.Public, Private: key.Private[:1]}
+	badDH := NewCipherSuite(failingHandshakeDH{DH25519, providerErr}, CipherChaChaPoly, HashSHA256)
+	badCipher := NewCipherSuite(DH25519, cipherFn{func(k [32]byte) Cipher {
+		return failingHandshakeCipher{CipherChaChaPoly.Cipher(k), providerErr}
+	}, CipherChaChaPoly.CipherName()}, HashSHA256)
+	for _, tc := range []struct {
+		name  string
+		suite CipherSuite
+		key   DHKey
+		cause error
+	}{
+		{"invalid local key", cs, badKey, nil},
+		{"DH provider failure", badDH, key, providerErr},
+		{"cipher provider failure", badCipher, key, providerErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := NewHandshakeState(Config{CipherSuite: tc.suite, Pattern: HandshakeNK, StaticKeypair: tc.key})
+			assertNoError(t, err)
+			before := viewHandshake(r)
+			_, _, _, err = r.ReadMessage(nil, msg)
+			if err == nil || errors.Is(err, ErrHandshakeMessageRejected) || (tc.cause != nil && !errors.Is(err, tc.cause)) {
+				t.Fatalf("unexpected read error: %v", err)
+			}
+			assertSameView(t, "local failure", viewHandshake(r), before)
+		})
+	}
+}
+
+func TestHandshakeRejectedReadFallbackEphemeral(t *testing.T) {
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	rng := new(RandomInc)
+	static, err := cs.GenerateKeypair(rng)
+	assertNoError(t, err)
+	stale, err := cs.GenerateKeypair(rng)
+	assertNoError(t, err)
+
+	firstFlight := func(peerStatic []byte) []byte {
+		t.Helper()
+		i, err := NewHandshakeState(Config{CipherSuite: cs, Random: rng, Pattern: HandshakeNK, Initiator: true, PeerStatic: peerStatic})
+		assertNoError(t, err)
+		msg, _, _, err := i.WriteMessage(nil, []byte("first"))
+		assertNoError(t, err)
+		return msg
+	}
+	bad, good := firstFlight(stale.Public), firstFlight(static.Public)
+	badKey, goodKey := bad[:cs.DHLen()], good[:cs.DHLen()]
+	if bytes.Equal(badKey, goodKey) {
+		t.Fatal("test flights must have different ephemeral keys")
+	}
+	r, err := NewHandshakeState(Config{CipherSuite: cs, Pattern: HandshakeNK, StaticKeypair: static})
+	assertNoError(t, err)
+	auth := authFailure(t, CipherChaChaPoly)
+	assertReadRejected(t, "NK payload for a stale static key", r, bad, auth, badKey)
+
+	// A short read clears the old key but cannot publish its own ephemeral.
+	_, _, _, err = r.ReadMessage(nil, goodKey)
+	assertEqual(t, err, ErrShortMessage)
+	assertBytes(t, r.PeerEphemeral(), nil)
+	assertReadRejected(t, "NK payload for a stale static key again", r, bad, auth, badKey)
+	payload, _, _, err := r.ReadMessage(nil, good)
+	assertNoError(t, err)
+	assertEqual(t, string(payload), "first")
+	assertBytes(t, r.PeerEphemeral(), goodKey)
+	assertEqual(t, r.MessageIndex(), 1)
+
+	// Without the responder's private key, es cannot succeed.
+	r, err = NewHandshakeState(Config{CipherSuite: cs, Pattern: HandshakeNK, StaticKeypair: DHKey{Public: static.Public}})
+	assertNoError(t, err)
+	_, _, _, err = r.ReadMessage(nil, good)
+	assertEqual(t, err, errMissingDHKey)
+	assertBytes(t, r.PeerEphemeral(), nil)
+}
+
+// TestHandshakeRejectedReadXXfallback covers fallback from IK and IKpsk0
+// first messages using only the existing PeerEphemeral getter.
+func TestHandshakeRejectedReadXXfallback(t *testing.T) {
+	t.Run("IK", func(t *testing.T) { testRejectedReadXXfallback(t, nil) })
+	t.Run("IKpsk0", func(t *testing.T) { testRejectedReadXXfallback(t, make([]byte, 32)) })
+}
+
+func testRejectedReadXXfallback(t *testing.T, psk []byte) {
+	t.Helper()
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	rngA, rngB := new(RandomInc), new(RandomInc)
+	*rngB = 0x40
+	staticA, err := cs.GenerateKeypair(rngA)
+	assertNoError(t, err)
+	staticB, err := cs.GenerateKeypair(rngB)
+	assertNoError(t, err)
+	staleB, err := cs.GenerateKeypair(rngB)
+	assertNoError(t, err)
+
+	// Alice starts IK with a static key Bob no longer holds.
+	alice, err := NewHandshakeState(Config{CipherSuite: cs, Random: rngA, Pattern: HandshakeIK, Initiator: true, StaticKeypair: staticA, PeerStatic: staleB.Public, PresharedKey: psk})
+	assertNoError(t, err)
+	bob, err := NewHandshakeState(Config{CipherSuite: cs, Random: rngB, Pattern: HandshakeIK, StaticKeypair: staticB, PresharedKey: psk})
+	assertNoError(t, err)
+	msg, _, _, err := alice.WriteMessage(nil, []byte("ik"))
+	assertNoError(t, err)
+	assertReadRejected(t, "IK message for a stale static key", bob, msg, authFailure(t, CipherChaChaPoly), alice.LocalEphemeral().Public)
+	clear(msg) // The fallback key must not borrow the input buffer.
+	assertBytes(t, bob.PeerEphemeral(), alice.LocalEphemeral().Public)
+	bobFB, err := NewHandshakeState(Config{CipherSuite: cs, Random: rngB, Pattern: HandshakeXXfallback, Initiator: true, StaticKeypair: staticB, PeerEphemeral: bob.PeerEphemeral()})
+	assertNoError(t, err)
+	aliceFB, err := NewHandshakeState(Config{CipherSuite: cs, Random: rngA, Pattern: HandshakeXXfallback, StaticKeypair: staticA, EphemeralKeypair: alice.LocalEphemeral()})
+	assertNoError(t, err)
+
+	msg, _, _, err = bobFB.WriteMessage(nil, []byte("fallback"))
+	assertNoError(t, err)
+	payload, _, _, err := aliceFB.ReadMessage(nil, msg)
+	assertNoError(t, err)
+	assertEqual(t, string(payload), "fallback")
+	assertBytes(t, aliceFB.PeerStatic(), staticB.Public)
+
+	msg, a1, a2, err := aliceFB.WriteMessage(nil, []byte("done"))
+	assertNoError(t, err)
+	payload, b1, b2, err := bobFB.ReadMessage(nil, msg)
+	assertNoError(t, err)
+	assertEqual(t, string(payload), "done")
+	assertBytes(t, bobFB.PeerStatic(), staticA.Public)
+	assertBytes(t, aliceFB.ChannelBinding(), bobFB.ChannelBinding())
+	for _, pair := range [][2]*CipherState{{b1, a1}, {a2, b2}} {
+		ct, err := pair[0].Encrypt(nil, nil, []byte("transport"))
+		assertNoError(t, err)
+		pt, err := pair[1].Decrypt(nil, nil, ct)
+		assertNoError(t, err)
+		assertBytes(t, pt, []byte("transport"))
+	}
 }
 
 func TestHandshakeFailedWrite(t *testing.T) {
@@ -598,6 +972,9 @@ func TestHandshakeFailedWrite(t *testing.T) {
 	// IN generates an ephemeral before discovering the missing static key.
 	_, _, _, err = hs.WriteMessage(nil, nil)
 	assertError(t, err)
+	if errors.Is(err, ErrHandshakeMessageRejected) {
+		t.Fatalf("write failure reported as a rejected message: %v", err)
+	}
 	assertEqual(t, hs.MessageIndex(), 0)
 	_, _, _, err = hs.WriteMessage(nil, nil)
 	assertEqual(t, err, ErrHandshakeFailed)

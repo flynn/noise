@@ -2,6 +2,7 @@ package noise
 
 import (
 	"crypto/rand"
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -184,6 +185,9 @@ func TestMessageLenMatchesWriteMessage(t *testing.T) {
 				// Trim the five payload bytes plus one byte of required overhead.
 				_, _, _, err = reader.ReadMessage(nil, msg[:len(msg)-6])
 				assertEqual(t, err, ErrShortMessage)
+				if !errors.Is(err, ErrHandshakeMessageRejected) {
+					t.Fatalf("%s psk %d message %d: short read did not match ErrHandshakeMessageRejected: %v", p.Name, placement, i, err)
+				}
 				assertEqual(t, reader.MessageIndex(), i)
 				got, _, _, err := reader.ReadMessage(nil, msg)
 				assertNoError(t, err)

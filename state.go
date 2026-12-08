@@ -7,6 +7,7 @@
 package noise
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -120,33 +121,42 @@ func (s *CipherState) Rekey() {
 
 type symmetricState struct {
 	CipherState
-	hasK bool
-	ck   []byte
-	h    []byte
-
-	prevCK []byte
-	prevH  []byte
+	hasK    bool
+	ck      []byte
+	h       []byte
+	keyTemp []byte // hash-sized HKDF output; cleared after installing the key
 }
 
-func (s *symmetricState) InitializeSymmetric(handshakeName []byte) {
+func (s *symmetricState) InitializeSymmetric(handshakeName []byte) (readScratch []byte) {
 	h := s.cs.Hash()
-	if len(handshakeName) <= h.Size() {
-		s.h = make([]byte, h.Size())
+	n := h.Size()
+	// Reserve live and candidate transcript buffers and a shared HKDF
+	// output buffer in one allocation. Cap each slice at its region's
+	// end so appends such as Hash.Sum cannot spill into the next region.
+	//
+	// 0         n         2*n       3*n       4*n       5*n
+	// | live h  | live ck | read h  | read ck | keyTemp |
+	//                     |<-- readScratch -->|
+	buf := make([]byte, 5*n)
+	s.h, s.ck = buf[:n:n], buf[n:2*n:2*n]
+	s.keyTemp = buf[4*n:]
+	if len(handshakeName) <= n {
 		copy(s.h, handshakeName)
 	} else {
 		h.Write(handshakeName)
-		s.h = h.Sum(nil)
+		s.h = h.Sum(s.h[:0])
 	}
-	s.ck = make([]byte, len(s.h))
 	copy(s.ck, s.h)
+	return buf[2*n : 4*n : 4*n]
 }
 
 func (s *symmetricState) MixKey(dhOutput []byte) {
 	s.n = 0
 	s.hasK = true
 	var hk []byte
-	s.ck, hk, _ = hkdf(s.cs.Hash, 2, s.ck[:0], s.k[:0], nil, s.ck, dhOutput)
+	s.ck, hk, _ = hkdf(s.cs.Hash, 2, s.ck[:0], s.keyTemp[:0], nil, s.ck, dhOutput)
 	copy(s.k[:], hk)
+	clear(s.keyTemp)
 	s.c = s.cs.Cipher(s.k)
 }
 
@@ -160,9 +170,10 @@ func (s *symmetricState) MixHash(data []byte) {
 func (s *symmetricState) MixKeyAndHash(data []byte) {
 	var hk []byte
 	var temp []byte
-	s.ck, temp, hk = hkdf(s.cs.Hash, 3, s.ck[:0], temp, s.k[:0], s.ck, data)
+	s.ck, temp, hk = hkdf(s.cs.Hash, 3, s.ck[:0], temp, s.keyTemp[:0], s.ck, data)
 	s.MixHash(temp)
 	copy(s.k[:], hk)
+	clear(s.keyTemp)
 	s.c = s.cs.Cipher(s.k)
 	s.n = 0
 	s.hasK = true
@@ -181,19 +192,6 @@ func (s *symmetricState) EncryptAndHash(out, plaintext []byte) ([]byte, error) {
 	return ciphertext, nil
 }
 
-func (s *symmetricState) DecryptAndHash(out, data []byte) ([]byte, error) {
-	if !s.hasK {
-		s.MixHash(data)
-		return append(out, data...), nil
-	}
-	plaintext, err := s.Decrypt(out, s.h, data)
-	if err != nil {
-		return nil, err
-	}
-	s.MixHash(data)
-	return plaintext, nil
-}
-
 func (s *symmetricState) Split() (*CipherState, *CipherState) {
 	s1, s2 := &CipherState{cs: s.cs}, &CipherState{cs: s.cs}
 	hk1, hk2, _ := hkdf(s.cs.Hash, 2, s1.k[:0], s2.k[:0], nil, s.ck, nil)
@@ -202,27 +200,6 @@ func (s *symmetricState) Split() (*CipherState, *CipherState) {
 	s1.c = s.cs.Cipher(s1.k)
 	s2.c = s.cs.Cipher(s2.k)
 	return s1, s2
-}
-
-func (s *symmetricState) Checkpoint() {
-	if len(s.ck) > cap(s.prevCK) {
-		s.prevCK = make([]byte, len(s.ck))
-	}
-	s.prevCK = s.prevCK[:len(s.ck)]
-	copy(s.prevCK, s.ck)
-
-	if len(s.h) > cap(s.prevH) {
-		s.prevH = make([]byte, len(s.h))
-	}
-	s.prevH = s.prevH[:len(s.h)]
-	copy(s.prevH, s.h)
-}
-
-func (s *symmetricState) Rollback() {
-	s.ck = s.ck[:len(s.prevCK)]
-	copy(s.ck, s.prevCK)
-	s.h = s.h[:len(s.prevH)]
-	copy(s.h, s.prevH)
 }
 
 // A MessagePattern is a single message or operation used in a Noise handshake.
@@ -254,19 +231,21 @@ const MaxMsgLen = 65535
 // A HandshakeState tracks the state of a Noise handshake. It may be discarded
 // after the handshake is complete.
 type HandshakeState struct {
-	ss              symmetricState
-	publicKeyLen    int
-	s               DHKey  // local static keypair
-	e               DHKey  // local ephemeral keypair
-	rs              []byte // remote party's static public key
-	re              []byte // remote party's ephemeral public key
-	psk             []byte // preshared key, maybe zero length
-	willPsk         bool   // indicates if preshared key will be used (even if not yet set)
-	messagePatterns [][]MessagePattern
-	failed          bool
-	initiator       bool
-	msgIdx          int
-	rng             io.Reader
+	ss                symmetricState
+	readScratch       []byte // isolated transcript buffers, reused across reads
+	publicKeyLen      int
+	s                 DHKey  // local static keypair
+	e                 DHKey  // local ephemeral keypair
+	rs                []byte // remote party's static public key
+	re                []byte // remote party's ephemeral public key
+	fallbackEphemeral []byte // untrusted key exposed only by PeerEphemeral
+	psk               []byte // preshared key, maybe zero length
+	willPsk           bool   // indicates if preshared key will be used (even if not yet set)
+	messagePatterns   [][]MessagePattern
+	failed            bool
+	initiator         bool
+	msgIdx            int
+	rng               io.Reader
 }
 
 // A Config provides the details necessary to process a Noise handshake. It is
@@ -356,15 +335,17 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 
 		pskModifier = fmt.Sprintf("psk%d", c.PresharedKeyPlacement)
 		hs.messagePatterns = append([][]MessagePattern(nil), hs.messagePatterns...)
+		pskTokens := []MessagePattern{MessagePatternPSK}
 		if c.PresharedKeyPlacement == 0 {
-			hs.messagePatterns[0] = append([]MessagePattern{MessagePatternPSK}, hs.messagePatterns[0]...)
+			hs.messagePatterns[0] = append(pskTokens, hs.messagePatterns[0]...)
 		} else {
 			i := c.PresharedKeyPlacement - 1
-			hs.messagePatterns[i] = append(append([]MessagePattern(nil), hs.messagePatterns[i]...), MessagePatternPSK)
+			hs.messagePatterns[i] = append(append([]MessagePattern(nil), hs.messagePatterns[i]...), pskTokens...)
 		}
 	}
 
-	hs.ss.InitializeSymmetric([]byte("Noise_" + c.Pattern.Name + pskModifier + "_" + string(hs.ss.cs.Name())))
+	name := c.Pattern.Name + pskModifier
+	hs.readScratch = hs.ss.InitializeSymmetric([]byte("Noise_" + name + "_" + string(hs.ss.cs.Name())))
 	hs.ss.MixHash(c.Prologue)
 	for _, m := range c.Pattern.InitiatorPreMessages {
 		switch {
@@ -407,16 +388,20 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	if !s.isWriteTurn() {
 		return nil, nil, nil, errors.New("noise: unexpected call to WriteMessage should be ReadMessage")
 	}
-	if s.msgIdx > len(s.messagePatterns)-1 {
+	if s.msgIdx >= len(s.messagePatterns) {
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
 	}
 	if len(payload) > MaxMsgLen || s.messageLen(len(payload)) > MaxMsgLen {
 		return nil, nil, nil, ErrMessageTooLong
 	}
 
-	out, cs1, cs2, err := s.writeMessage(out, payload)
-	s.failed = err != nil
-	return out, cs1, cs2, err
+	out, err := s.writeMessage(out, payload)
+	if err != nil {
+		s.failed = true
+		return nil, nil, nil, err
+	}
+	cs1, cs2 := s.advance()
+	return out, cs1, cs2, nil
 }
 
 func (s *HandshakeState) isWriteTurn() bool {
@@ -433,54 +418,59 @@ func (s *HandshakeState) advance() (*CipherState, *CipherState) {
 	return s.ss.Split()
 }
 
-func (s *HandshakeState) writeMessage(out, payload []byte) ([]byte, *CipherState, *CipherState, error) {
+func (s *HandshakeState) writeMessage(out, payload []byte) ([]byte, error) {
 	var err error
-	for _, msg := range s.messagePatterns[s.msgIdx] {
-		switch msg {
-		case MessagePatternE:
-			e, err := s.ss.cs.GenerateKeypair(s.rng)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			if len(e.Public) != s.publicKeyLen {
-				return nil, nil, nil, errors.New("noise: generated ephemeral public key has an unexpected length")
-			}
-			s.e = e
-			out = append(out, s.e.Public...)
-			s.ss.MixHash(s.e.Public)
-			if s.willPsk {
-				s.ss.MixKey(s.e.Public)
-			}
-		case MessagePatternS:
-			if len(s.s.Public) == 0 {
-				return nil, nil, nil, errors.New("noise: invalid state, s.Public is nil")
-			}
-			out, err = s.ss.EncryptAndHash(out, s.s.Public)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-		case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS:
-			if err := s.mixDH(msg); err != nil {
-				return nil, nil, nil, err
-			}
-		case MessagePatternPSK:
-			if len(s.psk) == 0 {
-				return nil, nil, nil, errors.New("noise: cannot send psk message without psk set")
-			}
-			s.ss.MixKeyAndHash(s.psk)
+	for _, token := range s.messagePatterns[s.msgIdx] {
+		out, err = s.writeToken(out, token)
+		if err != nil {
+			return nil, err
 		}
 	}
-	out, err = s.ss.EncryptAndHash(out, payload)
-	if err != nil {
-		return nil, nil, nil, err
+	return s.ss.EncryptAndHash(out, payload)
+}
+
+func (s *HandshakeState) writeToken(out []byte, token MessagePattern) ([]byte, error) {
+	switch token {
+	case MessagePatternE:
+		e, err := s.ss.cs.GenerateKeypair(s.rng)
+		if err != nil {
+			return nil, err
+		}
+		if len(e.Public) != s.publicKeyLen {
+			return nil, errors.New("noise: generated ephemeral public key has an unexpected length")
+		}
+		s.e = e
+		out = append(out, e.Public...)
+		s.mixEphemeral(&s.ss, e.Public)
+		return out, nil
+	case MessagePatternS:
+		if len(s.s.Public) == 0 {
+			return nil, errors.New("noise: invalid state, s.Public is nil")
+		}
+		return s.ss.EncryptAndHash(out, s.s.Public)
+	case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS:
+		return out, s.mixDH(&s.ss, token, s.rs, s.re)
+	case MessagePatternPSK:
+		if len(s.psk) == 0 {
+			return nil, errors.New("noise: cannot send psk message without psk set")
+		}
+		s.ss.MixKeyAndHash(s.psk)
 	}
-	cs1, cs2 := s.advance()
-	return out, cs1, cs2, nil
+	return out, nil
 }
 
 // ErrShortMessage is returned when a handshake message is shorter than the
 // minimum wire length for the next message. The handshake state is unchanged.
-var ErrShortMessage = errors.New("noise: message is too short")
+// It matches ErrHandshakeMessageRejected when tested with errors.Is.
+var ErrShortMessage error = &shortMessageError{}
+
+type shortMessageError struct{}
+
+func (*shortMessageError) Error() string { return "noise: message is too short" }
+
+func (*shortMessageError) Is(target error) bool {
+	return target == ErrHandshakeMessageRejected
+}
 
 // ErrMessageTooLong is returned by WriteMessage if the handshake message,
 // including keys and authentication tags, would be longer than MaxMsgLen, and
@@ -493,7 +483,37 @@ var ErrMessageTooLong = errors.New("noise: message is too long")
 // handshake write failed during processing.
 var ErrHandshakeFailed = errors.New("noise: handshake has failed")
 
-func (s *HandshakeState) mixDH(token MessagePattern) error {
+// ErrHandshakeMessageRejected indicates a candidate message was too short or
+// failed a key agreement, peer key validation, or decryption check. The
+// handshake and output buffer are unchanged.
+var ErrHandshakeMessageRejected = errors.New("noise: handshake message rejected")
+
+func classifyPeerDHError(err error) error {
+	var peerErr *PeerDHError
+	if errors.As(err, &peerErr) {
+		return rejectHandshakeMessage(err)
+	}
+	return err
+}
+
+func rejectHandshakeMessage(err error) error {
+	return fmt.Errorf("%w: %w", ErrHandshakeMessageRejected, err)
+}
+
+func (s *HandshakeState) shouldMixEphemeralIntoKey() bool {
+	return s.willPsk
+}
+
+func (s *HandshakeState) mixEphemeral(ss *symmetricState, public []byte) {
+	ss.MixHash(public)
+	if s.shouldMixEphemeralIntoKey() {
+		ss.MixKey(public)
+	}
+}
+
+var errMissingDHKey = errors.New("noise: missing DH key")
+
+func (s *HandshakeState) mixDH(ss *symmetricState, token MessagePattern, peerStatic, peerEphemeral []byte) error {
 	// The token names order the initiator's key before the responder's.
 	if !s.initiator {
 		switch token {
@@ -506,21 +526,24 @@ func (s *HandshakeState) mixDH(token MessagePattern) error {
 	var private, public []byte
 	switch token {
 	case MessagePatternDHEE:
-		private, public = s.e.Private, s.re
+		private, public = s.e.Private, peerEphemeral
 	case MessagePatternDHES:
-		private, public = s.e.Private, s.rs
+		private, public = s.e.Private, peerStatic
 	case MessagePatternDHSE:
-		private, public = s.s.Private, s.re
+		private, public = s.s.Private, peerEphemeral
 	case MessagePatternDHSS:
-		private, public = s.s.Private, s.rs
+		private, public = s.s.Private, peerStatic
 	default:
 		return errors.New("noise: invalid DH token")
 	}
-	secret, err := s.ss.cs.DH(private, public)
+	if len(private) == 0 || len(public) == 0 {
+		return errMissingDHKey
+	}
+	secret, err := ss.cs.DH(private, public)
 	if err != nil {
 		return err
 	}
-	s.ss.MixKey(secret)
+	ss.MixKey(secret)
 	return nil
 }
 
@@ -562,7 +585,7 @@ func (s *HandshakeState) messageOverhead(staticLen int) int {
 		n += s.tokenWireLen(t, staticLen, hasK)
 		switch t {
 		case MessagePatternE:
-			hasK = hasK || s.willPsk
+			hasK = hasK || s.shouldMixEphemeralIntoKey()
 		case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS, MessagePatternPSK:
 			hasK = true
 		}
@@ -587,84 +610,172 @@ func (s *HandshakeState) SetPresharedKey(psk []byte) error {
 // will be returned, one is used for encryption of messages to the remote peer,
 // the other is used for decryption of messages from the remote peer. It is an
 // error to call this method out of sync with the handshake pattern.
+// On error the handshake's cryptographic state and out are unchanged. See
+// [HandshakeState.PeerEphemeral] for the fallback exception. A datagram
+// protocol may discard a message rejected with ErrHandshakeMessageRejected
+// and try another complete message for the same step. A protocol following
+// Noise's abort rule must instead discard the handshake on key agreement or
+// decryption errors.
 func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState, *CipherState, error) {
+	s.fallbackEphemeral = nil
 	if s.failed {
 		return nil, nil, nil, ErrHandshakeFailed
 	}
 	if s.isWriteTurn() {
 		return nil, nil, nil, errors.New("noise: unexpected call to ReadMessage should be WriteMessage")
 	}
-	if s.msgIdx > len(s.messagePatterns)-1 {
+	if s.msgIdx >= len(s.messagePatterns) {
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
 	}
 
 	if len(message) > MaxMsgLen {
 		return nil, nil, nil, ErrMessageTooLong
 	}
-
 	if len(message) < s.messageOverhead(s.publicKeyLen) {
 		return nil, nil, nil, ErrShortMessage
 	}
 
-	return s.readMessage(out, message)
-}
-
-func (s *HandshakeState) readMessage(out, message []byte) ([]byte, *CipherState, *CipherState, error) {
-	rsSet := false
-	s.ss.Checkpoint()
-
-	var err error
-	for _, msg := range s.messagePatterns[s.msgIdx] {
-		switch msg {
-		case MessagePatternE, MessagePatternS:
-			expected := s.tokenWireLen(msg, s.publicKeyLen, s.ss.hasK)
-			if len(message) < expected {
-				return nil, nil, nil, ErrShortMessage
-			}
-			switch msg {
-			case MessagePatternE:
-				if cap(s.re) < expected {
-					s.re = make([]byte, expected)
-				}
-				s.re = s.re[:expected]
-				copy(s.re, message[:expected])
-				s.ss.MixHash(s.re)
-				if s.willPsk {
-					s.ss.MixKey(s.re)
-				}
-			case MessagePatternS:
-				if len(s.rs) > 0 {
-					return nil, nil, nil, errors.New("noise: invalid state, rs is not nil")
-				}
-				s.rs, err = s.ss.DecryptAndHash(s.rs[:0], message[:expected])
-				rsSet = true
-			}
-			if err != nil {
-				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-				}
-				return nil, nil, nil, err
-			}
-			message = message[expected:]
-		case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS:
-			if err := s.mixDH(msg); err != nil {
-				return nil, nil, nil, err
-			}
-		case MessagePatternPSK:
-			s.ss.MixKeyAndHash(s.psk)
-		}
-	}
-	out, err = s.ss.DecryptAndHash(out, message)
+	r := s.beginRead()
+	defer clear(s.readScratch)
+	payload, err := r.readMessage(message)
 	if err != nil {
-		s.ss.Rollback()
-		if rsSet {
-			s.rs = nil
+		// Only retain an ephemeral from the start of a responder's first
+		// flight, and only when es succeeded before decryption failed.
+		if s.msgIdx == 0 && !s.initiator && r.mixedES && r.decryptFailed {
+			s.fallbackEphemeral = bytes.Clone(r.re)
 		}
 		return nil, nil, nil, err
 	}
+
+	// Only write to out after a successful read. Commit first so it can copy
+	// the peer ephemeral from message before an overlapping out overwrites it.
+	r.commit()
+	// With nil out, copy an unencrypted payload so the caller can reuse
+	// message. Decrypted plaintext already has its own buffer and can be
+	// returned directly. With non-nil out, append either kind of payload.
+	if out != nil || !s.ss.hasK {
+		payload = append(out, payload...)
+	}
 	cs1, cs2 := s.advance()
-	return out, cs1, cs2, nil
+	return payload, cs1, cs2, nil
+}
+
+// handshakeRead owns the mutable state of a candidate read. It borrows
+// configuration and previously established keys from the live handshake.
+type handshakeRead struct {
+	hs                        *HandshakeState
+	ss                        symmetricState
+	rs, re                    []byte
+	readStatic, readEphemeral bool
+	leadingEphemeral          bool
+	mixedES, decryptFailed    bool
+}
+
+func (s *HandshakeState) beginRead() handshakeRead {
+	r := handshakeRead{hs: s, ss: s.ss, rs: s.rs, re: s.re}
+	// Redirect h and ck to scratch before processing any tokens. keyTemp
+	// can stay shared: key derivation uses and clears it before returning.
+	n := len(s.ss.h)
+	r.ss.h, r.ss.ck = s.readScratch[:n:n], s.readScratch[n:]
+	copy(r.ss.h, s.ss.h)
+	copy(r.ss.ck, s.ss.ck)
+	return r
+}
+
+func (r *handshakeRead) commit() {
+	s := r.hs
+	if r.readEphemeral {
+		s.re = bytes.Clone(r.re)
+	}
+	if r.readStatic {
+		s.rs = r.rs
+	}
+	// Copy the contents rather than adopting the scratch slices: ReadMessage
+	// clears them on return and reuses them on the next read.
+	copy(s.ss.h, r.ss.h)
+	copy(s.ss.ck, r.ss.ck)
+	s.ss.CipherState, s.ss.hasK = r.ss.CipherState, r.ss.hasK
+}
+
+func (r *handshakeRead) readMessage(message []byte) ([]byte, error) {
+	initialLen := len(message)
+	for _, token := range r.hs.messagePatterns[r.hs.msgIdx] {
+		rest, err := r.readToken(message, token)
+		if err != nil {
+			return nil, err
+		}
+		if token == MessagePatternE {
+			// Tokens such as psk can precede e without consuming wire bytes.
+			r.leadingEphemeral = len(message) == initialLen
+			r.mixedES = false
+		}
+		message = rest
+	}
+	return r.decrypt(message)
+}
+
+func (r *handshakeRead) readToken(message []byte, token MessagePattern) ([]byte, error) {
+	s := r.hs
+	n := s.tokenWireLen(token, s.publicKeyLen, r.ss.hasK)
+	if len(message) < n {
+		return nil, ErrShortMessage
+	}
+	// Cap field at its wire length so appending to it cannot overwrite rest.
+	field, rest := message[:n:n], message[n:]
+	switch token {
+	case MessagePatternE:
+		r.re, r.readEphemeral = field, true
+		s.mixEphemeral(&r.ss, field)
+	case MessagePatternS:
+		return rest, r.readStaticKey(field)
+	case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS:
+		if err := s.mixDH(&r.ss, token, r.rs, r.re); err != nil {
+			return nil, classifyPeerDHError(err)
+		}
+		if token == MessagePatternDHES {
+			r.mixedES = r.leadingEphemeral
+		}
+	case MessagePatternPSK:
+		r.ss.MixKeyAndHash(s.psk)
+	}
+	return rest, nil
+}
+
+func (r *handshakeRead) readStaticKey(field []byte) error {
+	if len(r.rs) > 0 {
+		return errors.New("noise: invalid state, rs is not nil")
+	}
+	key, err := r.decrypt(field)
+	if err != nil {
+		return err
+	}
+	// An unencrypted key still points into message. A decrypted key
+	// already has its own buffer and can be retained without copying.
+	if !r.ss.hasK {
+		key = bytes.Clone(key)
+	}
+	r.rs, r.readStatic = key, true
+	return nil
+}
+
+func (r *handshakeRead) decrypt(message []byte) ([]byte, error) {
+	if !r.ss.hasK {
+		r.ss.MixHash(message)
+		return message, nil
+	}
+	// An AEAD may write to its destination even when authentication fails.
+	// Use a private destination so a rejected read leaves out unchanged,
+	// including the bytes in its spare capacity.
+	payload, err := r.ss.Decrypt(nil, r.ss.h, message)
+	if err != nil {
+		if _, builtin := r.ss.c.(aeadCipher); builtin && err != ErrMaxNonce && err != ErrCipherSuiteCopied {
+			err = rejectHandshakeMessage(err)
+		}
+		r.decryptFailed = errors.Is(err, ErrHandshakeMessageRejected)
+		return nil, err
+	}
+	r.ss.MixHash(message)
+	return payload, nil
 }
 
 // ChannelBinding provides a value that uniquely identifies the session and can
@@ -690,10 +801,16 @@ func (s *HandshakeState) MessageIndex() int {
 	return s.msgIdx
 }
 
-// PeerEphemeral returns the ephemeral key provided by the remote peer during
-// a handshake. It is an error to call this method if a handshake message
-// containing a static key has not been read.
+// PeerEphemeral returns the remote peer's ephemeral key from a successful
+// ReadMessage or from Config. For classical fallback, if the first message
+// received by the responder begins with an ephemeral key and decryption
+// fails after es succeeds, it instead returns that unauthenticated key
+// until the next call to ReadMessage. Use this key only as a pre-message in
+// a new fallback handshake; it is not used if the original read is retried.
 func (s *HandshakeState) PeerEphemeral() []byte {
+	if s.fallbackEphemeral != nil {
+		return s.fallbackEphemeral
+	}
 	return s.re
 }
 
