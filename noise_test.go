@@ -586,6 +586,25 @@ func TestHandshakeRollback_rs(t *testing.T) {
 	assertBytes(t, msg, expected)
 }
 
+func TestHandshakeFailedWrite(t *testing.T) {
+	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
+	hs, err := NewHandshakeState(Config{
+		CipherSuite: cs,
+		Pattern:     HandshakeIN,
+		Initiator:   true,
+	})
+	assertNoError(t, err)
+
+	// IN generates an ephemeral before discovering the missing static key.
+	_, _, _, err = hs.WriteMessage(nil, nil)
+	assertError(t, err)
+	assertEqual(t, hs.MessageIndex(), 0)
+	_, _, _, err = hs.WriteMessage(nil, nil)
+	assertEqual(t, err, ErrHandshakeFailed)
+	_, _, _, err = hs.ReadMessage(nil, nil)
+	assertEqual(t, err, ErrHandshakeFailed)
+}
+
 func TestSetNonce(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA512)
 	rngI := new(RandomInc)
