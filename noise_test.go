@@ -244,6 +244,79 @@ func TestXXRoundtrip(t *testing.T) {
 	assertEqual(t, string(res), "worri")
 }
 
+func TestHandshakeRejectsInvalidPSKPlacement(t *testing.T) {
+	for _, placement := range []int{-1, 1, 3} {
+		hs, err := NewHandshakeState(Config{
+			CipherSuite: NewCipherSuite(DH25519, CipherAESGCM, HashSHA256),
+			Pattern:     HandshakeNN, PresharedKeyPlacement: placement,
+		})
+		if hs != nil || err == nil {
+			t.Fatalf("accepted placement %d without a PSK", placement)
+		}
+		if placement == 1 {
+			assertEqual(t, err, ErrMissingPSK)
+		}
+	}
+}
+
+func TestHandshakeMissingPSK(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		new  func(Config) (*HandshakeState, error)
+	}{
+		{"classical", func(c Config) (*HandshakeState, error) {
+			c.Pattern = HandshakeNN
+			c.CipherSuite = NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
+			return NewHandshakeState(c)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i, err := tc.new(Config{Initiator: true, PresharedKeyPlacement: 2})
+			assertNoError(t, err)
+			r, err := tc.new(Config{PresharedKeyPlacement: 2})
+			assertNoError(t, err)
+
+			// The first message doesn't need the key on either side.
+			first, _, _, err := i.WriteMessage(nil, nil)
+			assertNoError(t, err)
+			_, _, _, err = r.ReadMessage(nil, first)
+			assertNoError(t, err)
+
+			psk := bytes.Repeat([]byte{0x42}, 32)
+			buf := bytes.Repeat([]byte{0xA5}, 4096)
+			unchanged := bytes.Clone(buf)
+			before := viewHandshake(r)
+			local := r.LocalEphemeral()
+			out, c1, c2, err := r.WriteMessage(buf[:1], []byte("reply"))
+			if err != ErrMissingPSK || out != nil || c1 != nil || c2 != nil {
+				t.Fatalf("missing PSK on write: got %v, want ErrMissingPSK with no output", err)
+			}
+			assertSameView(t, "write", viewHandshake(r), before)
+			assertBytes(t, r.LocalEphemeral().Public, local.Public)
+			assertBytes(t, buf, unchanged)
+			assertNoError(t, r.SetPresharedKey(psk))
+			reply, r1, r2, err := r.WriteMessage(nil, []byte("reply"))
+			assertNoError(t, err)
+
+			before = viewHandshake(i)
+			out, c1, c2, err = i.ReadMessage(buf[:1], reply)
+			if err != ErrMissingPSK || out != nil || c1 != nil || c2 != nil {
+				t.Fatalf("missing PSK on read: got %v, want ErrMissingPSK with no output", err)
+			}
+			assertSameView(t, "read", viewHandshake(i), before)
+			assertBytes(t, buf, unchanged)
+			assertNoError(t, i.SetPresharedKey(psk))
+			out, c1, c2, err = i.ReadMessage(nil, reply)
+			assertNoError(t, err)
+			assertEqual(t, string(out), "reply")
+			assertBytes(t, i.ChannelBinding(), r.ChannelBinding())
+			if c1 == nil || c2 == nil || r1 == nil || r2 == nil || c1.UnsafeKey() != r1.UnsafeKey() || c2.UnsafeKey() != r2.UnsafeKey() {
+				t.Fatal("transport keys do not match after retry")
+			}
+		})
+	}
+}
+
 func Test_IXpsk2_Roundtrip(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
 	rngI := new(RandomInc)

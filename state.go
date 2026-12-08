@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 )
 
 // A CipherState provides symmetric encryption and decryption after a successful
@@ -320,10 +321,14 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 	hs.ss.cs = c.CipherSuite
 
 	pskModifier := ""
-	// NB: for psk{0,1} we must have preshared key set in configuration as its needed in the first
-	// message. For psk{2+} we may not know the correct psk yet so it might not be set.
-	if len(c.PresharedKey) > 0 || c.PresharedKeyPlacement >= 2 {
-		if c.PresharedKeyPlacement < 0 || c.PresharedKeyPlacement > len(hs.messagePatterns) || len(hs.messagePatterns) == 0 {
+	if c.PresharedKeyPlacement < 0 || c.PresharedKeyPlacement > len(hs.messagePatterns) {
+		return nil, errors.New("noise: invalid PSK placement")
+	}
+	if c.PresharedKeyPlacement == 1 && len(c.PresharedKey) == 0 {
+		return nil, ErrMissingPSK
+	}
+	if len(c.PresharedKey) > 0 || c.PresharedKeyPlacement != 0 {
+		if len(hs.messagePatterns) == 0 {
 			return nil, errors.New("noise: invalid PSK placement")
 		}
 		hs.willPsk = true
@@ -380,7 +385,7 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 // remote peer, the other is used for decryption of messages from the remote
 // peer. It is an error to call this method out of sync with the handshake
 // pattern. A failure during message processing makes the handshake unusable;
-// an oversized payload or out-of-turn call does not.
+// an oversized payload, out-of-turn call, or missing PSK does not.
 func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState, *CipherState, error) {
 	if s.failed {
 		return nil, nil, nil, ErrHandshakeFailed
@@ -393,6 +398,10 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	}
 	if len(payload) > MaxMsgLen || s.messageLen(len(payload)) > MaxMsgLen {
 		return nil, nil, nil, ErrMessageTooLong
+	}
+
+	if s.missingPSK() {
+		return nil, nil, nil, ErrMissingPSK
 	}
 
 	out, err := s.writeMessage(out, payload)
@@ -451,9 +460,6 @@ func (s *HandshakeState) writeToken(out []byte, token MessagePattern) ([]byte, e
 	case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS:
 		return out, s.mixDH(&s.ss, token, s.rs, s.re)
 	case MessagePatternPSK:
-		if len(s.psk) == 0 {
-			return nil, errors.New("noise: cannot send psk message without psk set")
-		}
 		s.ss.MixKeyAndHash(s.psk)
 	}
 	return out, nil
@@ -596,6 +602,16 @@ func (s *HandshakeState) messageOverhead(staticLen int) int {
 	return n
 }
 
+// ErrMissingPSK is returned by ReadMessage or WriteMessage when the current
+// message requires a preshared key that has not been set. The handshake and
+// output buffer are unchanged. Retry after calling SetPresharedKey.
+var ErrMissingPSK = errors.New("noise: psk message requires a preshared key, but none is set")
+
+func (s *HandshakeState) missingPSK() bool {
+	return len(s.psk) == 0 && slices.Contains(s.messagePatterns[s.msgIdx], MessagePatternPSK)
+}
+
+// SetPresharedKey sets the 32-byte key before processing a message that uses it.
 func (s *HandshakeState) SetPresharedKey(psk []byte) error {
 	if len(psk) != 32 {
 		return errors.New("noise: specification mandates 256-bit preshared keys")
@@ -633,6 +649,10 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	}
 	if len(message) < s.messageOverhead(s.publicKeyLen) {
 		return nil, nil, nil, ErrShortMessage
+	}
+
+	if s.missingPSK() {
+		return nil, nil, nil, ErrMissingPSK
 	}
 
 	r := s.beginRead()
