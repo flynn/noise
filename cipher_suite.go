@@ -30,7 +30,8 @@ type DHFunc interface {
 	GenerateKeypair(random io.Reader) (DHKey, error)
 
 	// DH performs a Diffie-Hellman calculation between the provided private and
-	// public keys and returns the result.
+	// public keys and returns the result. It must not modify or retain its inputs.
+	// Return a *PeerDHError for failures attributable to the peer's public key.
 	DH(privkey, pubkey []byte) ([]byte, error)
 
 	// DHLen returns the length in bytes of an encoded public key.
@@ -39,6 +40,28 @@ type DHFunc interface {
 
 	// DHName is the name of the DH function.
 	DHName() string
+}
+
+// PeerDHError reports a DH failure attributable to the peer's public key.
+// During a handshake read, it is classified as [ErrHandshakeMessageRejected].
+// Providers must not use it for failures involving the local private key or
+// other local errors.
+type PeerDHError struct {
+	Err error // Optional underlying cause.
+}
+
+func (e *PeerDHError) Error() string {
+	if e == nil || e.Err == nil {
+		return "noise: invalid peer DH public key"
+	}
+	return e.Err.Error()
+}
+
+func (e *PeerDHError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
 }
 
 // A HashFunc implements a cryptographic hash function.
@@ -68,7 +91,9 @@ type Cipher interface {
 
 	// Decrypt authenticates the ciphertext and optional authenticated data and
 	// then decrypts the provided ciphertext using the provided nonce and
-	// appends it to out.
+	// appends it to out. It must not modify or retain ad or ciphertext,
+	// except through an overlapping out buffer. A call must not affect the
+	// result of subsequent calls with the same inputs.
 	Decrypt(out []byte, n uint64, ad, ciphertext []byte) ([]byte, error)
 }
 
@@ -131,10 +156,14 @@ func (dh25519) DH(privkey, pubkey []byte) ([]byte, error) {
 	}
 	pub, err := ecdh.X25519().NewPublicKey(pubkey)
 	if err != nil {
-		return nil, err
+		return nil, &PeerDHError{Err: err}
 	}
-	// ECDH returns an error if the result is all zeroes (a low-order public key).
-	return priv.ECDH(pub)
+	// For X25519 on the same curve, ECDH can only reject a low-order peer key.
+	secret, err := priv.ECDH(pub)
+	if err != nil {
+		return nil, &PeerDHError{Err: err}
+	}
+	return secret, nil
 }
 
 func (dh25519) DHLen() int     { return 32 }

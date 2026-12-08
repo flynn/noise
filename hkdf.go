@@ -23,6 +23,8 @@ func hkdf(h func() hash.Hash, outputs int, out1, out2, out3, chainingKey, inputK
 		panic("outputs > 3")
 	}
 
+	// out1 can reuse chainingKey's buffer: extract the temporary key
+	// before writing the first output.
 	tempMAC := hmac.New(h, chainingKey)
 	tempMAC.Write(inputKeyMaterial)
 	tempKey := tempMAC.Sum(out2)
