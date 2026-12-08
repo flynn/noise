@@ -7,6 +7,9 @@
 //
 // Use [NewKEMHandshakeState] with [NewKEMCipherSuite]. The example below
 // uses [KEMPatternNK] with [MLKEM768].
+//
+// Classical handshakes are not recommended. [NewHandshakeState] is available
+// for compatibility with existing classical Noise protocols.
 package noise
 
 import (
@@ -306,8 +309,8 @@ type Config struct {
 	PeerEphemeral []byte
 }
 
-// NewHandshakeState starts a classical Noise handshake. For KEM handshakes,
-// use [NewKEMHandshakeState] instead.
+// NewHandshakeState starts a classical Noise handshake. You should use
+// [NewKEMHandshakeState] instead for post-quantum security.
 func NewHandshakeState(c Config) (*HandshakeState, error) {
 	if _, ok := c.CipherSuite.(mlkemCipherSuite); ok {
 		return nil, errors.New("noise: use NewKEMHandshakeState with an ML-KEM cipher suite")

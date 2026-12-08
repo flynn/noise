@@ -2,9 +2,28 @@ package noise
 
 import "strings"
 
-// Classical handshake patterns.
+// Classical handshake patterns. These
+// handshakes are not recommended, use [NewKEMHandshakeState] instead.
+var (
+	HandshakeNN         = classicalNN
+	HandshakeKN         = classicalKN
+	HandshakeNK         = classicalNK
+	HandshakeKK         = classicalKK
+	HandshakeNX         = classicalNX
+	HandshakeKX         = classicalKX
+	HandshakeXN         = classicalXN
+	HandshakeIN         = classicalIN
+	HandshakeXK         = classicalXK
+	HandshakeIK         = classicalIK
+	HandshakeXX         = classicalXX
+	HandshakeXXfallback = classicalXXfallback
+	HandshakeIX         = classicalIX
+	HandshakeN          = classicalN
+	HandshakeK          = classicalK
+	HandshakeX          = classicalX
+)
 
-var HandshakeNN = HandshakePattern{
+var classicalNN = HandshakePattern{
 	Name: "NN",
 	Messages: [][]MessagePattern{
 		{MessagePatternE},
@@ -12,7 +31,7 @@ var HandshakeNN = HandshakePattern{
 	},
 }
 
-var HandshakeKN = HandshakePattern{
+var classicalKN = HandshakePattern{
 	Name:                 "KN",
 	InitiatorPreMessages: []MessagePattern{MessagePatternS},
 	Messages: [][]MessagePattern{
@@ -21,7 +40,7 @@ var HandshakeKN = HandshakePattern{
 	},
 }
 
-var HandshakeNK = HandshakePattern{
+var classicalNK = HandshakePattern{
 	Name:                 "NK",
 	ResponderPreMessages: []MessagePattern{MessagePatternS},
 	Messages: [][]MessagePattern{
@@ -30,7 +49,7 @@ var HandshakeNK = HandshakePattern{
 	},
 }
 
-var HandshakeKK = HandshakePattern{
+var classicalKK = HandshakePattern{
 	Name:                 "KK",
 	InitiatorPreMessages: []MessagePattern{MessagePatternS},
 	ResponderPreMessages: []MessagePattern{MessagePatternS},
@@ -40,7 +59,7 @@ var HandshakeKK = HandshakePattern{
 	},
 }
 
-var HandshakeNX = HandshakePattern{
+var classicalNX = HandshakePattern{
 	Name: "NX",
 	Messages: [][]MessagePattern{
 		{MessagePatternE},
@@ -48,7 +67,7 @@ var HandshakeNX = HandshakePattern{
 	},
 }
 
-var HandshakeKX = HandshakePattern{
+var classicalKX = HandshakePattern{
 	Name:                 "KX",
 	InitiatorPreMessages: []MessagePattern{MessagePatternS},
 	Messages: [][]MessagePattern{
@@ -57,7 +76,7 @@ var HandshakeKX = HandshakePattern{
 	},
 }
 
-var HandshakeXN = HandshakePattern{
+var classicalXN = HandshakePattern{
 	Name: "XN",
 	Messages: [][]MessagePattern{
 		{MessagePatternE},
@@ -66,7 +85,7 @@ var HandshakeXN = HandshakePattern{
 	},
 }
 
-var HandshakeIN = HandshakePattern{
+var classicalIN = HandshakePattern{
 	Name: "IN",
 	Messages: [][]MessagePattern{
 		{MessagePatternE, MessagePatternS},
@@ -74,7 +93,7 @@ var HandshakeIN = HandshakePattern{
 	},
 }
 
-var HandshakeXK = HandshakePattern{
+var classicalXK = HandshakePattern{
 	Name:                 "XK",
 	ResponderPreMessages: []MessagePattern{MessagePatternS},
 	Messages: [][]MessagePattern{
@@ -84,7 +103,7 @@ var HandshakeXK = HandshakePattern{
 	},
 }
 
-var HandshakeIK = HandshakePattern{
+var classicalIK = HandshakePattern{
 	Name:                 "IK",
 	ResponderPreMessages: []MessagePattern{MessagePatternS},
 	Messages: [][]MessagePattern{
@@ -93,7 +112,7 @@ var HandshakeIK = HandshakePattern{
 	},
 }
 
-var HandshakeXX = HandshakePattern{
+var classicalXX = HandshakePattern{
 	Name: "XX",
 	Messages: [][]MessagePattern{
 		{MessagePatternE},
@@ -102,7 +121,7 @@ var HandshakeXX = HandshakePattern{
 	},
 }
 
-var HandshakeXXfallback = HandshakePattern{
+var classicalXXfallback = HandshakePattern{
 	Name:                 "XXfallback",
 	ResponderPreMessages: []MessagePattern{MessagePatternE},
 	Messages: [][]MessagePattern{
@@ -111,7 +130,7 @@ var HandshakeXXfallback = HandshakePattern{
 	},
 }
 
-var HandshakeIX = HandshakePattern{
+var classicalIX = HandshakePattern{
 	Name: "IX",
 	Messages: [][]MessagePattern{
 		{MessagePatternE, MessagePatternS},
@@ -119,7 +138,7 @@ var HandshakeIX = HandshakePattern{
 	},
 }
 
-var HandshakeN = HandshakePattern{
+var classicalN = HandshakePattern{
 	Name:                 "N",
 	ResponderPreMessages: []MessagePattern{MessagePatternS},
 	Messages: [][]MessagePattern{
@@ -127,7 +146,7 @@ var HandshakeN = HandshakePattern{
 	},
 }
 
-var HandshakeK = HandshakePattern{
+var classicalK = HandshakePattern{
 	Name:                 "K",
 	InitiatorPreMessages: []MessagePattern{MessagePatternS},
 	ResponderPreMessages: []MessagePattern{MessagePatternS},
@@ -136,7 +155,7 @@ var HandshakeK = HandshakePattern{
 	},
 }
 
-var HandshakeX = HandshakePattern{
+var classicalX = HandshakePattern{
 	Name:                 "X",
 	ResponderPreMessages: []MessagePattern{MessagePatternS},
 	Messages: [][]MessagePattern{
