@@ -345,6 +345,9 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 	// NB: for psk{0,1} we must have preshared key set in configuration as its needed in the first
 	// message. For psk{2+} we may not know the correct psk yet so it might not be set.
 	if len(c.PresharedKey) > 0 || c.PresharedKeyPlacement >= 2 {
+		if c.PresharedKeyPlacement < 0 || c.PresharedKeyPlacement > len(hs.messagePatterns) || len(hs.messagePatterns) == 0 {
+			return nil, errors.New("noise: invalid PSK placement")
+		}
 		hs.willPsk = true
 		if len(c.PresharedKey) > 0 {
 			if err := hs.SetPresharedKey(c.PresharedKey); err != nil {
@@ -357,7 +360,8 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 		if c.PresharedKeyPlacement == 0 {
 			hs.messagePatterns[0] = append([]MessagePattern{MessagePatternPSK}, hs.messagePatterns[0]...)
 		} else {
-			hs.messagePatterns[c.PresharedKeyPlacement-1] = append(hs.messagePatterns[c.PresharedKeyPlacement-1], MessagePatternPSK)
+			i := c.PresharedKeyPlacement - 1
+			hs.messagePatterns[i] = append(append([]MessagePattern(nil), hs.messagePatterns[i]...), MessagePatternPSK)
 		}
 	}
 
@@ -407,6 +411,10 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 		return nil, nil, nil, ErrMessageTooLong
 	}
 
+	return s.writeMessage(out, payload)
+}
+
+func (s *HandshakeState) writeMessage(out, payload []byte) ([]byte, *CipherState, *CipherState, error) {
 	var err error
 	for _, msg := range s.messagePatterns[s.msgIdx] {
 		switch msg {
@@ -432,46 +440,10 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 			if err != nil {
 				return nil, nil, nil, err
 			}
-		case MessagePatternDHEE:
-			dh, err := s.ss.cs.DH(s.e.Private, s.re)
-			if err != nil {
+		case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS:
+			if err := s.mixDH(msg); err != nil {
 				return nil, nil, nil, err
 			}
-			s.ss.MixKey(dh)
-		case MessagePatternDHES:
-			if s.initiator {
-				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				s.ss.MixKey(dh)
-			} else {
-				dh, err := s.ss.cs.DH(s.s.Private, s.re)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				s.ss.MixKey(dh)
-			}
-		case MessagePatternDHSE:
-			if s.initiator {
-				dh, err := s.ss.cs.DH(s.s.Private, s.re)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				s.ss.MixKey(dh)
-			} else {
-				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				s.ss.MixKey(dh)
-			}
-		case MessagePatternDHSS:
-			dh, err := s.ss.cs.DH(s.s.Private, s.rs)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			s.ss.MixKey(dh)
 		case MessagePatternPSK:
 			if len(s.psk) == 0 {
 				return nil, nil, nil, errors.New("noise: cannot send psk message without psk set")
@@ -479,12 +451,12 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 			s.ss.MixKeyAndHash(s.psk)
 		}
 	}
-	s.shouldWrite = false
-	s.msgIdx++
 	out, err = s.ss.EncryptAndHash(out, payload)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	s.shouldWrite = false
+	s.msgIdx++
 
 	if s.msgIdx >= len(s.messagePatterns) {
 		cs1, cs2 := s.ss.Split()
@@ -494,7 +466,8 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	return out, nil, nil, nil
 }
 
-// ErrShortMessage is returned by ReadMessage if a message is not as long as it should be.
+// ErrShortMessage is returned when a handshake message is shorter than the
+// minimum wire length for the next message. The handshake state is unchanged.
 var ErrShortMessage = errors.New("noise: message is too short")
 
 // ErrMessageTooLong is returned by WriteMessage if the handshake message,
@@ -504,33 +477,82 @@ var ErrShortMessage = errors.New("noise: message is too short")
 // smaller payload.
 var ErrMessageTooLong = errors.New("noise: message is too long")
 
-// messageLen returns the length of the next handshake message with a payload
-// of payloadLen bytes. NewHandshakeState and WriteMessage limit the static key
-// and payload to MaxMsgLen bytes, so the sum cannot overflow.
+func (s *HandshakeState) mixDH(token MessagePattern) error {
+	// The token names order the initiator's key before the responder's.
+	if !s.initiator {
+		switch token {
+		case MessagePatternDHES:
+			token = MessagePatternDHSE
+		case MessagePatternDHSE:
+			token = MessagePatternDHES
+		}
+	}
+	var private, public []byte
+	switch token {
+	case MessagePatternDHEE:
+		private, public = s.e.Private, s.re
+	case MessagePatternDHES:
+		private, public = s.e.Private, s.rs
+	case MessagePatternDHSE:
+		private, public = s.s.Private, s.re
+	case MessagePatternDHSS:
+		private, public = s.s.Private, s.rs
+	default:
+		return errors.New("noise: invalid DH token")
+	}
+	secret, err := s.ss.cs.DH(private, public)
+	if err != nil {
+		return err
+	}
+	s.ss.MixKey(secret)
+	return nil
+}
+
+const handshakeTagLen = 16
+
+// tokenWireLen uses the cipher key state before the token is processed.
+// For s, writes use the configured key's actual length and reads use the
+// suite's declared public key length.
+func (s *HandshakeState) tokenWireLen(token MessagePattern, staticLen int, hasK bool) int {
+	switch token {
+	case MessagePatternE:
+		return s.publicKeyLen
+	case MessagePatternS:
+		if hasK {
+			return staticLen + handshakeTagLen
+		}
+		return staticLen
+	default:
+		return 0
+	}
+}
+
+// messageLen returns the wire length of the next outgoing handshake message.
 func (s *HandshakeState) messageLen(payloadLen int) int {
-	const tagLen = 16
+	return s.messageOverhead(len(s.s.Public)) + payloadLen
+}
+
+// messageOverhead is the wire length of the next message with an empty payload.
+// staticLen is the actual local key length for writes and the suite length for reads.
+// For example, the first classical IK message has this layout:
+//
+//	Tokens:  e               es    s                   ss    payload
+//	Wire:   [ephemeral key]       [encrypted s | tag]       [encrypted payload | tag]
+//
+// es and ss take no wire space but set the cipher key for the next field.
+func (s *HandshakeState) messageOverhead(staticLen int) int {
 	n, hasK := 0, s.ss.hasK
 	for _, t := range s.messagePatterns[s.msgIdx] {
+		n += s.tokenWireLen(t, staticLen, hasK)
 		switch t {
 		case MessagePatternE:
-			n += s.publicKeyLen
-			if s.willPsk {
-				hasK = true
-			}
-		case MessagePatternS:
-			// WriteMessage sends the configured static key as is, so count
-			// its actual length rather than DHLen.
-			n += len(s.s.Public)
-			if hasK {
-				n += tagLen
-			}
+			hasK = hasK || s.willPsk
 		case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS, MessagePatternPSK:
 			hasK = true
 		}
 	}
-	n += payloadLen
 	if hasK {
-		n += tagLen
+		n += handshakeTagLen
 	}
 	return n
 }
@@ -561,6 +583,14 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 		return nil, nil, nil, ErrMessageTooLong
 	}
 
+	if len(message) < s.messageOverhead(s.publicKeyLen) {
+		return nil, nil, nil, ErrShortMessage
+	}
+
+	return s.readMessage(out, message)
+}
+
+func (s *HandshakeState) readMessage(out, message []byte) ([]byte, *CipherState, *CipherState, error) {
 	rsSet := false
 	s.ss.Checkpoint()
 
@@ -568,20 +598,17 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	for _, msg := range s.messagePatterns[s.msgIdx] {
 		switch msg {
 		case MessagePatternE, MessagePatternS:
-			expected := s.publicKeyLen
-			if msg == MessagePatternS && s.ss.hasK {
-				expected += 16
-			}
+			expected := s.tokenWireLen(msg, s.publicKeyLen, s.ss.hasK)
 			if len(message) < expected {
 				return nil, nil, nil, ErrShortMessage
 			}
 			switch msg {
 			case MessagePatternE:
-				if cap(s.re) < s.publicKeyLen {
-					s.re = make([]byte, s.publicKeyLen)
+				if cap(s.re) < expected {
+					s.re = make([]byte, expected)
 				}
-				s.re = s.re[:s.publicKeyLen]
-				copy(s.re, message)
+				s.re = s.re[:expected]
+				copy(s.re, message[:expected])
 				s.ss.MixHash(s.re)
 				if s.willPsk {
 					s.ss.MixKey(s.re)
@@ -601,46 +628,10 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 				return nil, nil, nil, err
 			}
 			message = message[expected:]
-		case MessagePatternDHEE:
-			dh, err := s.ss.cs.DH(s.e.Private, s.re)
-			if err != nil {
+		case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS:
+			if err := s.mixDH(msg); err != nil {
 				return nil, nil, nil, err
 			}
-			s.ss.MixKey(dh)
-		case MessagePatternDHES:
-			if s.initiator {
-				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				s.ss.MixKey(dh)
-			} else {
-				dh, err := s.ss.cs.DH(s.s.Private, s.re)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				s.ss.MixKey(dh)
-			}
-		case MessagePatternDHSE:
-			if s.initiator {
-				dh, err := s.ss.cs.DH(s.s.Private, s.re)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				s.ss.MixKey(dh)
-			} else {
-				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-				s.ss.MixKey(dh)
-			}
-		case MessagePatternDHSS:
-			dh, err := s.ss.cs.DH(s.s.Private, s.rs)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			s.ss.MixKey(dh)
 		case MessagePatternPSK:
 			s.ss.MixKeyAndHash(s.psk)
 		}

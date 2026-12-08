@@ -181,8 +181,13 @@ func TestMessageLenMatchesWriteMessage(t *testing.T) {
 				if len(msg) != want {
 					t.Fatalf("%s psk %d message %d: messageLen %d, wrote %d", p.Name, placement, i, want, len(msg))
 				}
-				_, _, _, err = reader.ReadMessage(nil, msg)
+				// Trim the five payload bytes plus one byte of required overhead.
+				_, _, _, err = reader.ReadMessage(nil, msg[:len(msg)-6])
+				assertEqual(t, err, ErrShortMessage)
+				assertEqual(t, reader.MessageIndex(), i)
+				got, _, _, err := reader.ReadMessage(nil, msg)
 				assertNoError(t, err)
+				assertEqual(t, string(got), "hello")
 			}
 		}
 	}
