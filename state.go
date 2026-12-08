@@ -263,7 +263,6 @@ type HandshakeState struct {
 	psk             []byte // preshared key, maybe zero length
 	willPsk         bool   // indicates if preshared key will be used (even if not yet set)
 	messagePatterns [][]MessagePattern
-	shouldWrite     bool
 	failed          bool
 	initiator       bool
 	msgIdx          int
@@ -325,7 +324,6 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 		e:               c.EphemeralKeypair,
 		rs:              c.PeerStatic,
 		messagePatterns: c.Pattern.Messages,
-		shouldWrite:     c.Initiator,
 		initiator:       c.Initiator,
 		rng:             c.Random,
 	}
@@ -406,7 +404,7 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	if s.failed {
 		return nil, nil, nil, ErrHandshakeFailed
 	}
-	if !s.shouldWrite {
+	if !s.isWriteTurn() {
 		return nil, nil, nil, errors.New("noise: unexpected call to WriteMessage should be ReadMessage")
 	}
 	if s.msgIdx > len(s.messagePatterns)-1 {
@@ -419,6 +417,20 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	out, cs1, cs2, err := s.writeMessage(out, payload)
 	s.failed = err != nil
 	return out, cs1, cs2, err
+}
+
+func (s *HandshakeState) isWriteTurn() bool {
+	// The initiator sends the first message, then turns alternate.
+	return s.initiator == (s.msgIdx%2 == 0)
+}
+
+// advance is called only after a message has been successfully sent or read.
+func (s *HandshakeState) advance() (*CipherState, *CipherState) {
+	s.msgIdx++
+	if s.msgIdx < len(s.messagePatterns) {
+		return nil, nil
+	}
+	return s.ss.Split()
 }
 
 func (s *HandshakeState) writeMessage(out, payload []byte) ([]byte, *CipherState, *CipherState, error) {
@@ -462,15 +474,8 @@ func (s *HandshakeState) writeMessage(out, payload []byte) ([]byte, *CipherState
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	s.shouldWrite = false
-	s.msgIdx++
-
-	if s.msgIdx >= len(s.messagePatterns) {
-		cs1, cs2 := s.ss.Split()
-		return out, cs1, cs2, nil
-	}
-
-	return out, nil, nil, nil
+	cs1, cs2 := s.advance()
+	return out, cs1, cs2, nil
 }
 
 // ErrShortMessage is returned when a handshake message is shorter than the
@@ -586,7 +591,7 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	if s.failed {
 		return nil, nil, nil, ErrHandshakeFailed
 	}
-	if s.shouldWrite {
+	if s.isWriteTurn() {
 		return nil, nil, nil, errors.New("noise: unexpected call to ReadMessage should be WriteMessage")
 	}
 	if s.msgIdx > len(s.messagePatterns)-1 {
@@ -658,15 +663,8 @@ func (s *HandshakeState) readMessage(out, message []byte) ([]byte, *CipherState,
 		}
 		return nil, nil, nil, err
 	}
-	s.shouldWrite = true
-	s.msgIdx++
-
-	if s.msgIdx >= len(s.messagePatterns) {
-		cs1, cs2 := s.ss.Split()
-		return out, cs1, cs2, nil
-	}
-
-	return out, nil, nil, nil
+	cs1, cs2 := s.advance()
+	return out, cs1, cs2, nil
 }
 
 // ChannelBinding provides a value that uniquely identifies the session and can
