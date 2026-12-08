@@ -255,6 +255,7 @@ const MaxMsgLen = 65535
 // after the handshake is complete.
 type HandshakeState struct {
 	ss              symmetricState
+	publicKeyLen    int
 	s               DHKey  // local static keypair
 	e               DHKey  // local ephemeral keypair
 	rs              []byte // remote party's static public key
@@ -326,6 +327,10 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 		shouldWrite:     c.Initiator,
 		initiator:       c.Initiator,
 		rng:             c.Random,
+	}
+	hs.publicKeyLen = c.CipherSuite.DHLen()
+	if hs.publicKeyLen <= 0 || hs.publicKeyLen > MaxMsgLen {
+		return nil, errors.New("noise: invalid public key length for handshake cipher suite")
 	}
 	if hs.rng == nil {
 		hs.rng = rand.Reader
@@ -409,6 +414,9 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 			e, err := s.ss.cs.GenerateKeypair(s.rng)
 			if err != nil {
 				return nil, nil, nil, err
+			}
+			if len(e.Public) != s.publicKeyLen {
+				return nil, nil, nil, errors.New("noise: generated ephemeral public key has an unexpected length")
 			}
 			s.e = e
 			out = append(out, s.e.Public...)
@@ -505,7 +513,7 @@ func (s *HandshakeState) messageLen(payloadLen int) int {
 	for _, t := range s.messagePatterns[s.msgIdx] {
 		switch t {
 		case MessagePatternE:
-			n += s.ss.cs.DHLen()
+			n += s.publicKeyLen
 			if s.willPsk {
 				hasK = true
 			}
@@ -560,7 +568,7 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	for _, msg := range s.messagePatterns[s.msgIdx] {
 		switch msg {
 		case MessagePatternE, MessagePatternS:
-			expected := s.ss.cs.DHLen()
+			expected := s.publicKeyLen
 			if msg == MessagePatternS && s.ss.hasK {
 				expected += 16
 			}
@@ -569,10 +577,10 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			}
 			switch msg {
 			case MessagePatternE:
-				if cap(s.re) < s.ss.cs.DHLen() {
-					s.re = make([]byte, s.ss.cs.DHLen())
+				if cap(s.re) < s.publicKeyLen {
+					s.re = make([]byte, s.publicKeyLen)
 				}
-				s.re = s.re[:s.ss.cs.DHLen()]
+				s.re = s.re[:s.publicKeyLen]
 				copy(s.re, message)
 				s.ss.MixHash(s.re)
 				if s.willPsk {

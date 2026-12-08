@@ -4,8 +4,39 @@ import (
 	"crypto/rand"
 	"io"
 	"slices"
+	"strings"
 	"testing"
 )
+
+type reportedDHLen struct {
+	DHFunc
+	width int
+}
+
+func (d reportedDHLen) DHLen() int { return d.width }
+
+func TestClassicalHandshakeRejectsInvalidDHLen(t *testing.T) {
+	for _, n := range []int{-1, 0, MaxMsgLen + 1} {
+		suite := NewCipherSuite(reportedDHLen{DH25519, n}, CipherAESGCM, HashSHA256)
+		if _, err := NewHandshakeState(Config{CipherSuite: suite, Pattern: HandshakeNN}); err == nil {
+			t.Errorf("accepted public key length %d", n)
+		}
+	}
+}
+
+func TestClassicalHandshakeRejectsUnexpectedGeneratedKeyLength(t *testing.T) {
+	// An incorrect reported length must not let a generated 32-byte key
+	// push the message past the limit after the write preflight passed.
+	suite := NewCipherSuite(reportedDHLen{DH25519, 31}, CipherAESGCM, HashSHA256)
+	hs, err := NewHandshakeState(Config{CipherSuite: suite, Pattern: HandshakeNN, Initiator: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, _, _, err := hs.WriteMessage(nil, make([]byte, MaxMsgLen-31))
+	if err == nil || !strings.Contains(err.Error(), "ephemeral public key") || len(wire) != 0 || hs.MessageIndex() != 0 {
+		t.Fatalf("write returned %d bytes and error %v at message index %d", len(wire), err, hs.MessageIndex())
+	}
+}
 
 // countingRandom counts the bytes read from a random source.
 type countingRandom struct {
