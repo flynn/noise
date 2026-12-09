@@ -131,29 +131,42 @@ var DH25519 DHFunc = dh25519{}
 
 type dh25519 struct{}
 
-func (dh25519) GenerateKeypair(rng io.Reader) (DHKey, error) {
+func (dh dh25519) GenerateKeypair(rng io.Reader) (DHKey, error) {
+	key, _, err := dh.generatePrepared(rng)
+	return key, err
+}
+
+func (dh dh25519) generatePrepared(rng io.Reader) (DHKey, *ecdh.PrivateKey, error) {
 	privkey := make([]byte, 32)
 	if rng == nil {
 		rng = rand.Reader
 	}
 	if _, err := io.ReadFull(rng, privkey); err != nil {
-		return DHKey{}, err
+		return DHKey{}, nil, err
 	}
 	// The private key is built from bytes read from rng, rather than with
 	// ecdh.Curve.GenerateKey, because GenerateKey may ignore its random source
 	// and callers rely on rng for deterministic keys.
-	key, err := ecdh.X25519().NewPrivateKey(privkey)
+	key, err := dh.parsePrivate(privkey)
 	if err != nil {
-		return DHKey{}, err
+		return DHKey{}, nil, err
 	}
-	return DHKey{Private: privkey, Public: key.PublicKey().Bytes()}, nil
+	return DHKey{Private: privkey, Public: key.PublicKey().Bytes()}, key, nil
 }
 
-func (dh25519) DH(privkey, pubkey []byte) ([]byte, error) {
-	priv, err := ecdh.X25519().NewPrivateKey(privkey)
+func (dh25519) parsePrivate(private []byte) (*ecdh.PrivateKey, error) {
+	return ecdh.X25519().NewPrivateKey(private)
+}
+
+func (dh dh25519) DH(privkey, pubkey []byte) ([]byte, error) {
+	priv, err := dh.parsePrivate(privkey)
 	if err != nil {
 		return nil, err
 	}
+	return dh.dhPrepared(priv, pubkey)
+}
+
+func (dh25519) dhPrepared(priv *ecdh.PrivateKey, pubkey []byte) ([]byte, error) {
 	pub, err := ecdh.X25519().NewPublicKey(pubkey)
 	if err != nil {
 		return nil, &PeerDHError{Err: err}

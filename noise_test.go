@@ -869,6 +869,71 @@ func (c failingHandshakeCipher) Decrypt(_ []byte, _ uint64, _, _ []byte) ([]byte
 	return nil, c.err
 }
 
+func TestHandshakePreparedDHCache(t *testing.T) {
+	for _, dh := range []DHFunc{DH25519, P384, P521} {
+		t.Run(dh.DHName(), func(t *testing.T) {
+			cs := NewCipherSuite(dh, CipherChaChaPoly, HashSHA256)
+			key, err := dh.GenerateKeypair(nil)
+			assertNoError(t, err)
+			i, err := NewHandshakeState(Config{CipherSuite: cs, Pattern: HandshakeNK, Initiator: true, PeerStatic: key.Public})
+			assertNoError(t, err)
+			r, err := NewHandshakeState(Config{CipherSuite: cs, Pattern: HandshakeNK, StaticKeypair: key})
+			assertNoError(t, err)
+			msg, _, _, err := i.WriteMessage(nil, nil)
+			assertNoError(t, err)
+			if k := i.dhKeys.ephemeral; k == nil || !bytes.Equal(k.Bytes(), i.e.Private) {
+				t.Fatal("did not retain the generated ephemeral key")
+			}
+			if r.dhKeys.static != nil {
+				t.Fatal("prepared the static key before its first use")
+			}
+			bad := bytes.Clone(msg)
+			bad[len(bad)-1] ^= 1
+			if _, _, _, err := r.ReadMessage(nil, bad); !errors.Is(err, ErrHandshakeMessageRejected) {
+				t.Fatalf("tampered message: %v", err)
+			}
+			if r.dhKeys.static != nil {
+				t.Fatal("rejected read populated the live DH cache")
+			}
+			_, _, _, err = r.ReadMessage(nil, msg)
+			assertNoError(t, err)
+			if k := r.dhKeys.static; k == nil || !bytes.Equal(k.Bytes(), key.Private) {
+				t.Fatal("successful read did not commit the prepared static key")
+			}
+			msg, _, _, err = r.WriteMessage(nil, nil)
+			assertNoError(t, err)
+			_, _, _, err = i.ReadMessage(nil, msg)
+			assertNoError(t, err)
+			if i.dhKeys != (handshakeDHKeys{}) || r.dhKeys != (handshakeDHKeys{}) {
+				t.Fatal("completed handshakes retained cached DH keys")
+			}
+		})
+	}
+}
+
+type faultyHybridDH struct {
+	KEMDH
+	secret []byte
+	err    error
+}
+
+func (d faultyHybridDH) DH(_, _ []byte) ([]byte, error) { return d.secret, d.err }
+
+func TestPreparedDHDoesNotBypassCustomProvider(t *testing.T) {
+	cause := errors.New("custom DH failure")
+	provider := faultyHybridDH{KEMDH: P384, err: cause}
+	cs := NewCipherSuite(provider, CipherChaChaPoly, HashSHA256)
+	key, _, err := generateHandshakeDH(cs, nil)
+	assertNoError(t, err)
+	var keys handshakeDHKeys
+	if _, err := handshakeDH(cs, &keys.static, key.Private, key.Public); err != cause {
+		t.Fatalf("custom DH returned %v, want %v", err, cause)
+	}
+	if keys.static != nil {
+		t.Fatal("cached a key for a custom provider")
+	}
+}
+
 func TestHandshakeReadRejectsProviderPeerDHError(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
 	key, err := cs.GenerateKeypair(nil)
