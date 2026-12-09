@@ -234,6 +234,7 @@ const MaxMsgLen = 65535
 type HandshakeState struct {
 	ss                symmetricState
 	readScratch       []byte // isolated transcript buffers, reused across reads
+	dhKeys            handshakeDHKeys
 	publicKeyLen      int
 	s                 DHKey  // local static keypair
 	e                 DHKey  // local ephemeral keypair
@@ -278,11 +279,12 @@ type Config struct {
 	PresharedKeyPlacement int
 
 	// StaticKeypair is this peer's static keypair, required if part of the
-	// handshake.
+	// handshake. Do not modify the key bytes while the handshake is in use.
 	StaticKeypair DHKey
 
 	// EphemeralKeypair is this peer's ephemeral keypair that was provided as
-	// a pre-message in the handshake.
+	// a pre-message in the handshake. Do not modify the key bytes while
+	// the handshake is in use.
 	EphemeralKeypair DHKey
 
 	// PeerStatic is the static public key of the remote peer that was provided
@@ -407,6 +409,7 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	out, err := s.writeMessage(out, payload)
 	if err != nil {
 		s.failed = true
+		s.dhKeys = handshakeDHKeys{}
 		return nil, nil, nil, err
 	}
 	cs1, cs2 := s.advance()
@@ -424,6 +427,7 @@ func (s *HandshakeState) advance() (*CipherState, *CipherState) {
 	if s.msgIdx < len(s.messagePatterns) {
 		return nil, nil
 	}
+	s.dhKeys = handshakeDHKeys{}
 	return s.ss.Split()
 }
 
@@ -441,7 +445,7 @@ func (s *HandshakeState) writeMessage(out, payload []byte) ([]byte, error) {
 func (s *HandshakeState) writeToken(out []byte, token MessagePattern) ([]byte, error) {
 	switch token {
 	case MessagePatternE:
-		e, err := s.ss.cs.GenerateKeypair(s.rng)
+		e, dhKey, err := generateHandshakeDH(s.ss.cs, s.rng)
 		if err != nil {
 			return nil, err
 		}
@@ -449,6 +453,7 @@ func (s *HandshakeState) writeToken(out []byte, token MessagePattern) ([]byte, e
 			return nil, errors.New("noise: generated ephemeral public key has an unexpected length")
 		}
 		s.e = e
+		s.dhKeys.ephemeral = dhKey
 		out = append(out, e.Public...)
 		s.mixEphemeral(&s.ss, e.Public)
 		return out, nil
@@ -458,7 +463,7 @@ func (s *HandshakeState) writeToken(out []byte, token MessagePattern) ([]byte, e
 		}
 		return s.ss.EncryptAndHash(out, s.s.Public)
 	case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS:
-		return out, s.mixDH(&s.ss, token, s.rs, s.re)
+		return out, s.mixDH(&s.ss, token, s.rs, s.re, &s.dhKeys)
 	case MessagePatternPSK:
 		s.ss.MixKeyAndHash(s.psk)
 	}
@@ -519,7 +524,7 @@ func (s *HandshakeState) mixEphemeral(ss *symmetricState, public []byte) {
 
 var errMissingDHKey = errors.New("noise: missing DH key")
 
-func (s *HandshakeState) mixDH(ss *symmetricState, token MessagePattern, peerStatic, peerEphemeral []byte) error {
+func (s *HandshakeState) mixDH(ss *symmetricState, token MessagePattern, peerStatic, peerEphemeral []byte, keys *handshakeDHKeys) error {
 	// The token names order the initiator's key before the responder's.
 	if !s.initiator {
 		switch token {
@@ -530,14 +535,17 @@ func (s *HandshakeState) mixDH(ss *symmetricState, token MessagePattern, peerSta
 		}
 	}
 	var private, public []byte
+	cached := &keys.ephemeral
 	switch token {
 	case MessagePatternDHEE:
 		private, public = s.e.Private, peerEphemeral
 	case MessagePatternDHES:
 		private, public = s.e.Private, peerStatic
 	case MessagePatternDHSE:
+		cached = &keys.static
 		private, public = s.s.Private, peerEphemeral
 	case MessagePatternDHSS:
+		cached = &keys.static
 		private, public = s.s.Private, peerStatic
 	default:
 		return errors.New("noise: invalid DH token")
@@ -545,7 +553,7 @@ func (s *HandshakeState) mixDH(ss *symmetricState, token MessagePattern, peerSta
 	if len(private) == 0 || len(public) == 0 {
 		return errMissingDHKey
 	}
-	secret, err := ss.cs.DH(private, public)
+	secret, err := handshakeDH(ss.cs, cached, private, public)
 	if err != nil {
 		return err
 	}
@@ -689,10 +697,12 @@ type handshakeRead struct {
 	readStatic, readEphemeral bool
 	leadingEphemeral          bool
 	mixedES, decryptFailed    bool
+	dhKeys                    handshakeDHKeys
 }
 
 func (s *HandshakeState) beginRead() handshakeRead {
-	r := handshakeRead{hs: s, ss: s.ss, rs: s.rs, re: s.re}
+	// Copy the cache slots, not the immutable prepared keys they point to.
+	r := handshakeRead{hs: s, ss: s.ss, rs: s.rs, re: s.re, dhKeys: s.dhKeys}
 	// Redirect h and ck to scratch before processing any tokens. keyTemp
 	// can stay shared: key derivation uses and clears it before returning.
 	n := len(s.ss.h)
@@ -715,6 +725,7 @@ func (r *handshakeRead) commit() {
 	copy(s.ss.h, r.ss.h)
 	copy(s.ss.ck, r.ss.ck)
 	s.ss.CipherState, s.ss.hasK = r.ss.CipherState, r.ss.hasK
+	s.dhKeys = r.dhKeys
 }
 
 func (r *handshakeRead) readMessage(message []byte) ([]byte, error) {
@@ -749,7 +760,7 @@ func (r *handshakeRead) readToken(message []byte, token MessagePattern) ([]byte,
 	case MessagePatternS:
 		return rest, r.readStaticKey(field)
 	case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS:
-		if err := s.mixDH(&r.ss, token, r.rs, r.re); err != nil {
+		if err := s.mixDH(&r.ss, token, r.rs, r.re, &r.dhKeys); err != nil {
 			return nil, classifyPeerDHError(err)
 		}
 		if token == MessagePatternDHES {
@@ -835,7 +846,8 @@ func (s *HandshakeState) PeerEphemeral() []byte {
 }
 
 // LocalEphemeral returns the local ephemeral key pair generated during
-// a handshake.
+// a handshake. Do not modify the returned key bytes while the handshake is
+// in use. Clearing the bytes does not clear a prepared copy of the key.
 func (s *HandshakeState) LocalEphemeral() DHKey {
 	return s.e
 }
