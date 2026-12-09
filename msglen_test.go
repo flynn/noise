@@ -144,27 +144,21 @@ func TestHandshakeMessageLimit(t *testing.T) {
 	}
 }
 
-// TestHandshakeMessageLimitStaticKeyLen checks that the limit counts the
-// configured static public key as sent, even if its length is not DHLen.
-func TestHandshakeMessageLimitStaticKeyLen(t *testing.T) {
+func TestWriteMessageRejectsWrongStaticKeyLength(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
-	static, err := cs.GenerateKeypair(nil)
+	key, err := cs.GenerateKeypair(nil)
 	assertNoError(t, err)
-	static.Public = append(static.Public, 0)
-
-	// IN: the first message is e, s, then an unencrypted payload.
-	newHS := func() *HandshakeState {
-		hs, err := NewHandshakeState(Config{CipherSuite: cs, Pattern: HandshakeIN, Initiator: true, StaticKeypair: static})
+	for _, public := range [][]byte{key.Public[:31], append(bytes.Clone(key.Public), 0)} {
+		hs, err := NewHandshakeState(Config{
+			CipherSuite: cs, Pattern: HandshakeIN, Initiator: true,
+			StaticKeypair: DHKey{Private: key.Private, Public: public},
+		})
 		assertNoError(t, err)
-		return hs
+		msg, _, _, err := hs.WriteMessage(nil, nil)
+		if err == nil || msg != nil {
+			t.Fatalf("static key length %d: wrote %d bytes, error %v", len(public), len(msg), err)
+		}
 	}
-	maxPayload := MaxMsgLen - 32 - len(static.Public)
-
-	_, _, _, err = newHS().WriteMessage(nil, make([]byte, maxPayload+1))
-	assertEqual(t, err, ErrMessageTooLong)
-	msg, _, _, err := newHS().WriteMessage(nil, make([]byte, maxPayload))
-	assertNoError(t, err)
-	assertLen(t, msg, MaxMsgLen)
 }
 
 // TestStaticKeyTooLong checks that a static public key that could never fit

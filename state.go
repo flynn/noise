@@ -541,6 +541,9 @@ func (s *HandshakeState) writeToken(out []byte, token MessagePattern) ([]byte, e
 		if len(s.s.Public) == 0 {
 			return nil, errors.New("noise: invalid state, s.Public is nil")
 		}
+		if len(s.s.Public) != s.publicKeyLen {
+			return nil, errors.New("noise: static public key has an unexpected length")
+		}
 		return s.ss.EncryptAndHash(out, s.s.Public)
 	case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS:
 		return out, s.mixDH(&s.ss, token, s.rs, s.re, &s.dhKeys)
