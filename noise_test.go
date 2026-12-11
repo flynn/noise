@@ -135,6 +135,61 @@ func TestXX(t *testing.T) {
 	assertBytes(t, msg, expected)
 }
 
+func TestClassicalXXWithCompactDH(t *testing.T) {
+	for _, dh := range []KEMDH{P384, P521} {
+		t.Run(dh.DHName(), func(t *testing.T) {
+			suite := NewCipherSuite(dh, CipherChaChaPoly, HashSHA256)
+			staticI, err := dh.GenerateKeypair(nil)
+			assertNoError(t, err)
+			staticR, err := dh.GenerateKeypair(nil)
+			assertNoError(t, err)
+
+			i, err := NewHandshakeState(Config{CipherSuite: suite, Pattern: HandshakeXX, Initiator: true, StaticKeypair: staticI})
+			assertNoError(t, err)
+			r, err := NewHandshakeState(Config{CipherSuite: suite, Pattern: HandshakeXX, StaticKeypair: staticR})
+			assertNoError(t, err)
+
+			var iToR, iFromR, rFromI, rToI *CipherState
+			for _, flight := range []struct {
+				send, recv *HandshakeState
+				payload    string
+			}{
+				{i, r, "first"},
+				{r, i, "second"},
+				{i, r, "third"},
+			} {
+				var wire, got []byte
+				wire, iToR, iFromR, err = flight.send.WriteMessage(nil, []byte(flight.payload))
+				assertNoError(t, err)
+				got, rFromI, rToI, err = flight.recv.ReadMessage(nil, wire)
+				assertNoError(t, err)
+				assertEqual(t, string(got), flight.payload)
+			}
+			assertBytes(t, i.PeerStatic(), staticR.Public)
+			assertBytes(t, r.PeerStatic(), staticI.Public)
+			assertBytes(t, i.ChannelBinding(), r.ChannelBinding())
+
+			for _, direction := range []struct {
+				name       string
+				send, recv *CipherState
+			}{
+				{"initiator to responder", iToR, rFromI},
+				{"responder to initiator", rToI, iFromR},
+			} {
+				if direction.send == nil || direction.recv == nil {
+					t.Fatalf("%s: missing transport cipher state", direction.name)
+				}
+				payload := []byte(direction.name)
+				wire, err := direction.send.Encrypt(nil, nil, payload)
+				assertNoError(t, err)
+				got, err := direction.recv.Decrypt(nil, nil, wire)
+				assertNoError(t, err)
+				assertBytes(t, got, payload)
+			}
+		})
+	}
+}
+
 func TestIK(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
 	rngI := new(RandomInc)
@@ -268,6 +323,10 @@ func TestHandshakeMissingPSK(t *testing.T) {
 			c.Pattern = HandshakeNN
 			c.CipherSuite = NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
 			return NewHandshakeState(c)
+		}},
+		{"ML-KEM", func(c Config) (*HandshakeState, error) {
+			c.CipherSuite = NewKEMCipherSuite(MLKEM768, CipherAESGCM, HashSHA256)
+			return NewKEMHandshakeState(KEMPatternNN, c)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -910,14 +969,6 @@ func TestHandshakePreparedDHCache(t *testing.T) {
 		})
 	}
 }
-
-type faultyHybridDH struct {
-	KEMDH
-	secret []byte
-	err    error
-}
-
-func (d faultyHybridDH) DH(_, _ []byte) ([]byte, error) { return d.secret, d.err }
 
 func TestPreparedDHDoesNotBypassCustomProvider(t *testing.T) {
 	cause := errors.New("custom DH failure")

@@ -4,6 +4,9 @@
 // support mutual and optional authentication, identity hiding, forward secrecy,
 // zero round-trip encryption, and other advanced features. For more details,
 // visit https://noiseprotocol.org.
+//
+// Use [NewKEMHandshakeState] with [NewKEMCipherSuite]. The example below
+// uses [KEMPatternNK] with [MLKEM768].
 package noise
 
 import (
@@ -234,6 +237,8 @@ const MaxMsgLen = 65535
 type HandshakeState struct {
 	ss                symmetricState
 	readScratch       []byte // isolated transcript buffers, reused across reads
+	kem               *KEM
+	kemKeys           *mlkemHandshakeKeys
 	dhKeys            handshakeDHKeys
 	publicKeyLen      int
 	s                 DHKey  // local static keypair
@@ -256,11 +261,15 @@ type Config struct {
 	// CipherSuite is the set of cryptographic primitives that will be used.
 	CipherSuite CipherSuite
 
-	// Random is the source for cryptographically appropriate random bytes. If
-	// zero, it is automatically configured.
+	// Random is passed to the DH provider for classical ephemeral key generation.
+	// DH25519 reads from it directly; other providers may ignore it.
+	//
+	// Deprecated: Leave Random nil to use the standard cryptographic random
+	// source. NewKEMHandshakeState rejects a custom randomness source.
 	Random io.Reader
 
-	// Pattern is the pattern for the handshake.
+	// Pattern selects the classical pattern. Leave it unset when calling
+	// NewKEMHandshakeState, which takes a separate pattern argument.
 	Pattern HandshakePattern
 
 	// Initiator must be true if the first message in the handshake will be sent
@@ -280,6 +289,7 @@ type Config struct {
 
 	// StaticKeypair is this peer's static keypair, required if part of the
 	// handshake. Do not modify the key bytes while the handshake is in use.
+	// For a KEM handshake, use a keypair from [KEM.GenerateKeypair].
 	StaticKeypair DHKey
 
 	// EphemeralKeypair is this peer's ephemeral keypair that was provided as
@@ -296,8 +306,42 @@ type Config struct {
 	PeerEphemeral []byte
 }
 
-// NewHandshakeState starts a new handshake using the provided configuration.
+// NewHandshakeState starts a classical Noise handshake. For KEM handshakes,
+// use [NewKEMHandshakeState] instead.
 func NewHandshakeState(c Config) (*HandshakeState, error) {
+	if _, ok := c.CipherSuite.(mlkemCipherSuite); ok {
+		return nil, errors.New("noise: use NewKEMHandshakeState with an ML-KEM cipher suite")
+	}
+	if err := validateClassicalPattern(c.Pattern); err != nil {
+		return nil, err
+	}
+	return newHandshakeState(c)
+}
+
+// validateClassicalPattern checks caller-supplied tokens before the library
+// applies any PSK modifier. Pre-messages may contain only e and s.
+func validateClassicalPattern(p HandshakePattern) error {
+	for _, pre := range [][]MessagePattern{p.InitiatorPreMessages, p.ResponderPreMessages} {
+		for _, m := range pre {
+			if m != MessagePatternE && m != MessagePatternS {
+				return fmt.Errorf("noise: invalid pre-message token %d", m)
+			}
+		}
+	}
+	for _, flight := range p.Messages {
+		for _, m := range flight {
+			if m == MessagePatternPSK {
+				return errors.New("noise: configure PSK tokens with PresharedKeyPlacement")
+			}
+			if m < MessagePatternS || m > MessagePatternDHSS {
+				return fmt.Errorf("noise: invalid message token %d", m)
+			}
+		}
+	}
+	return nil
+}
+
+func newHandshakeState(c Config) (*HandshakeState, error) {
 	if len(c.StaticKeypair.Public) > MaxMsgLen {
 		return nil, errors.New("noise: static public key is longer than the maximum message length")
 	}
@@ -309,7 +353,24 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 		initiator:       c.Initiator,
 		rng:             c.Random,
 	}
-	hs.publicKeyLen = c.CipherSuite.DHLen()
+	var identity *mlkemStaticIdentity
+	switch cs := c.CipherSuite.(type) {
+	case mlkemCipherSuite:
+		identity = cs.identity
+		if identity != nil {
+			// Split copies the suite into the transport states, which do not
+			// need the static identity.
+			cs.identity = nil
+			c.CipherSuite = cs
+		}
+		hs.kem = &cs.kem
+		if n := cs.kem.ciphertextLen(); n <= 0 || n > MaxMsgLen {
+			return nil, errors.New("noise: invalid ML-KEM ciphertext length for handshake cipher suite")
+		}
+		hs.publicKeyLen = cs.kem.publicKeyLen()
+	default:
+		hs.publicKeyLen = cs.DHLen()
+	}
 	if hs.publicKeyLen <= 0 || hs.publicKeyLen > MaxMsgLen {
 		return nil, errors.New("noise: invalid public key length for handshake cipher suite")
 	}
@@ -343,6 +404,9 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 		pskModifier = fmt.Sprintf("psk%d", c.PresharedKeyPlacement)
 		hs.messagePatterns = append([][]MessagePattern(nil), hs.messagePatterns...)
 		pskTokens := []MessagePattern{MessagePatternPSK}
+		if hs.kem != nil {
+			pskTokens = append(pskTokens, messagePatternR)
+		}
 		if c.PresharedKeyPlacement == 0 {
 			hs.messagePatterns[0] = append(pskTokens, hs.messagePatterns[0]...)
 		} else {
@@ -352,6 +416,12 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 	}
 
 	name := c.Pattern.Name + pskModifier
+	if hs.kem != nil {
+		name = mlkemPatternName(c.Pattern.Name, pskModifier)
+		if err := hs.prepareMLKEMKeys(c.Pattern, identity); err != nil {
+			return nil, err
+		}
+	}
 	hs.readScratch = hs.ss.InitializeSymmetric([]byte("Noise_" + name + "_" + string(hs.ss.cs.Name())))
 	hs.ss.MixHash(c.Prologue)
 	for _, m := range c.Pattern.InitiatorPreMessages {
@@ -382,10 +452,10 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 }
 
 // WriteMessage appends a handshake message to out. The message will include the
-// optional payload if provided. If the handshake is completed by the call, two
-// CipherStates will be returned, one is used for encryption of messages to the
-// remote peer, the other is used for decryption of messages from the remote
-// peer. It is an error to call this method out of sync with the handshake
+// optional payload if provided. If the call completes the handshake, the first
+// [CipherState] carries initiator-to-responder traffic and the second carries
+// responder-to-initiator traffic, regardless of which peer calls this method.
+// It is an error to call this method out of sync with the handshake
 // pattern. A failure during message processing makes the handshake unusable;
 // an oversized payload, out-of-turn call, or missing PSK does not.
 func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState, *CipherState, error) {
@@ -409,6 +479,7 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	out, err := s.writeMessage(out, payload)
 	if err != nil {
 		s.failed = true
+		s.kemKeys = nil
 		s.dhKeys = handshakeDHKeys{}
 		return nil, nil, nil, err
 	}
@@ -427,6 +498,7 @@ func (s *HandshakeState) advance() (*CipherState, *CipherState) {
 	if s.msgIdx < len(s.messagePatterns) {
 		return nil, nil
 	}
+	s.kemKeys = nil
 	s.dhKeys = handshakeDHKeys{}
 	return s.ss.Split()
 }
@@ -444,7 +516,12 @@ func (s *HandshakeState) writeMessage(out, payload []byte) ([]byte, error) {
 
 func (s *HandshakeState) writeToken(out []byte, token MessagePattern) ([]byte, error) {
 	switch token {
+	case messagePatternEKEM, messagePatternSKEM, messagePatternR:
+		return s.writeMLKEMToken(out, token)
 	case MessagePatternE:
+		if s.kem != nil {
+			return s.writeMLKEMToken(out, token)
+		}
 		e, dhKey, err := generateHandshakeDH(s.ss.cs, s.rng)
 		if err != nil {
 			return nil, err
@@ -511,8 +588,9 @@ func rejectHandshakeMessage(err error) error {
 	return fmt.Errorf("%w: %w", ErrHandshakeMessageRejected, err)
 }
 
+// Only classical PSK patterns mix ephemeral public keys into the cipher key.
 func (s *HandshakeState) shouldMixEphemeralIntoKey() bool {
-	return s.willPsk
+	return s.willPsk && s.kem == nil
 }
 
 func (s *HandshakeState) mixEphemeral(ss *symmetricState, public []byte) {
@@ -575,6 +653,16 @@ func (s *HandshakeState) tokenWireLen(token MessagePattern, staticLen int, hasK 
 			return staticLen + handshakeTagLen
 		}
 		return staticLen
+	case messagePatternEKEM:
+		return s.kem.ciphertextLen()
+	case messagePatternSKEM:
+		n := s.kem.ciphertextLen()
+		if hasK {
+			n += handshakeTagLen
+		}
+		return n
+	case messagePatternR:
+		return mlkemNonceLen
 	default:
 		return 0
 	}
@@ -600,7 +688,8 @@ func (s *HandshakeState) messageOverhead(staticLen int) int {
 		switch t {
 		case MessagePatternE:
 			hasK = hasK || s.shouldMixEphemeralIntoKey()
-		case MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS, MessagePatternPSK:
+		case messagePatternEKEM, messagePatternSKEM, messagePatternR,
+			MessagePatternDHEE, MessagePatternDHES, MessagePatternDHSE, MessagePatternDHSS, MessagePatternPSK:
 			hasK = true
 		}
 	}
@@ -630,10 +719,10 @@ func (s *HandshakeState) SetPresharedKey(psk []byte) error {
 }
 
 // ReadMessage processes a received handshake message and appends the payload,
-// if any to out. If the handshake is completed by the call, two CipherStates
-// will be returned, one is used for encryption of messages to the remote peer,
-// the other is used for decryption of messages from the remote peer. It is an
-// error to call this method out of sync with the handshake pattern.
+// if any, to out. If the call completes the handshake, the first [CipherState]
+// carries initiator-to-responder traffic and the second carries
+// responder-to-initiator traffic, as with [HandshakeState.WriteMessage].
+// It is an error to call this method out of sync with the handshake pattern.
 // On error the handshake's cryptographic state and out are unchanged. See
 // [HandshakeState.PeerEphemeral] for the fallback exception. A datagram
 // protocol may discard a message rejected with ErrHandshakeMessageRejected
@@ -669,7 +758,7 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	if err != nil {
 		// Only retain an ephemeral from the start of a responder's first
 		// flight, and only when es succeeded before decryption failed.
-		if s.msgIdx == 0 && !s.initiator && r.mixedES && r.decryptFailed {
+		if s.kem == nil && s.msgIdx == 0 && !s.initiator && r.mixedES && r.decryptFailed {
 			s.fallbackEphemeral = bytes.Clone(r.re)
 		}
 		return nil, nil, nil, err
@@ -697,6 +786,7 @@ type handshakeRead struct {
 	readStatic, readEphemeral bool
 	leadingEphemeral          bool
 	mixedES, decryptFailed    bool
+	peerStatic, peerEphemeral mlkemPublicKey
 	dhKeys                    handshakeDHKeys
 }
 
@@ -716,9 +806,15 @@ func (r *handshakeRead) commit() {
 	s := r.hs
 	if r.readEphemeral {
 		s.re = bytes.Clone(r.re)
+		if s.kemKeys != nil {
+			s.kemKeys.peerEphemeral = r.peerEphemeral
+		}
 	}
 	if r.readStatic {
 		s.rs = r.rs
+		if s.kemKeys != nil {
+			s.kemKeys.peerStatic = r.peerStatic
+		}
 	}
 	// Copy the contents rather than adopting the scratch slices: ReadMessage
 	// clears them on return and reuses them on the next read.
@@ -754,7 +850,16 @@ func (r *handshakeRead) readToken(message []byte, token MessagePattern) ([]byte,
 	// Cap field at its wire length so appending to it cannot overwrite rest.
 	field, rest := message[:n:n], message[n:]
 	switch token {
+	case messagePatternEKEM, messagePatternSKEM, messagePatternR:
+		return rest, r.readMLKEMToken(field, token)
 	case MessagePatternE:
+		if s.kem != nil {
+			parsed, err := s.kem.parsePublicKey(field)
+			if err != nil {
+				return nil, rejectHandshakeMessage(err)
+			}
+			r.peerEphemeral = parsed
+		}
 		r.re, r.readEphemeral = field, true
 		s.mixEphemeral(&r.ss, field)
 	case MessagePatternS:
@@ -779,6 +884,12 @@ func (r *handshakeRead) readStaticKey(field []byte) error {
 	key, err := r.decrypt(field)
 	if err != nil {
 		return err
+	}
+	if r.hs.kem != nil {
+		r.peerStatic, err = r.hs.kem.parsePublicKey(key)
+		if err != nil {
+			return rejectHandshakeMessage(err)
+		}
 	}
 	// An unencrypted key still points into message. A decrypted key
 	// already has its own buffer and can be retained without copying.
@@ -845,9 +956,10 @@ func (s *HandshakeState) PeerEphemeral() []byte {
 	return s.re
 }
 
-// LocalEphemeral returns the local ephemeral key pair generated during
-// a handshake. Do not modify the returned key bytes while the handshake is
-// in use. Clearing the bytes does not clear a prepared copy of the key.
+// LocalEphemeral returns the local ephemeral key pair for a classical
+// handshake. It returns the zero value of [DHKey] for ML-KEM handshakes,
+// including hybrids. Do not modify the returned key bytes while the handshake
+// is in use. Clearing the bytes does not clear a prepared copy of the key.
 func (s *HandshakeState) LocalEphemeral() DHKey {
 	return s.e
 }
