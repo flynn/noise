@@ -1,6 +1,7 @@
 package noise
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -36,6 +37,48 @@ func TestClassicalHandshakeRejectsUnexpectedGeneratedKeyLength(t *testing.T) {
 	wire, _, _, err := hs.WriteMessage(nil, make([]byte, MaxMsgLen-31))
 	if err == nil || !strings.Contains(err.Error(), "ephemeral public key") || len(wire) != 0 || hs.MessageIndex() != 0 {
 		t.Fatalf("write returned %d bytes and error %v at message index %d", len(wire), err, hs.MessageIndex())
+	}
+}
+
+func TestClassicalHandshakeNISTPublicKeyLengthAtLimit(t *testing.T) {
+	for _, tc := range []struct {
+		dh        KEMDH
+		publicLen int
+	}{
+		{P384, 48},
+		{P521, 66},
+	} {
+		t.Run(tc.dh.DHName(), func(t *testing.T) {
+			suite := NewCipherSuite(tc.dh, CipherAESGCM, HashSHA256)
+			static, err := tc.dh.GenerateKeypair(nil)
+			assertNoError(t, err)
+			assertLen(t, static.Public, tc.publicLen)
+			i, err := NewHandshakeState(Config{CipherSuite: suite, Pattern: HandshakeNX, Initiator: true})
+			assertNoError(t, err)
+			r, err := NewHandshakeState(Config{CipherSuite: suite, Pattern: HandshakeNX, StaticKeypair: static})
+			assertNoError(t, err)
+			first, _, _, err := i.WriteMessage(nil, nil)
+			assertNoError(t, err)
+			assertLen(t, first, tc.publicLen)
+			_, _, _, err = r.ReadMessage(nil, first)
+			assertNoError(t, err)
+
+			// NX's response contains a clear ephemeral key, an encrypted static
+			// key, and an encrypted payload.
+			payload := bytes.Repeat([]byte{0xab}, MaxMsgLen-2*tc.publicLen-2*16)
+			if _, _, _, err := r.WriteMessage(nil, append(bytes.Clone(payload), 0)); !errors.Is(err, ErrMessageTooLong) {
+				t.Fatalf("oversize write: got %v, want ErrMessageTooLong", err)
+			}
+			wire, _, _, err := r.WriteMessage(nil, payload)
+			assertNoError(t, err)
+			assertLen(t, wire, MaxMsgLen)
+			got, _, _, err := i.ReadMessage(nil, wire)
+			assertNoError(t, err)
+			if !bytes.Equal(got, payload) {
+				t.Fatal("boundary read did not recover the payload")
+			}
+			assertBytes(t, i.PeerStatic(), static.Public)
+		})
 	}
 }
 

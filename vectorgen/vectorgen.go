@@ -79,7 +79,7 @@ func writeHandshake(out io.Writer, cs CipherSuite, h HandshakePattern, pskPlacem
 
 	configI := Config{
 		CipherSuite:           cs,
-		Random:                hexReader(key3),
+		Random:                hexReader(key3), //nolint:staticcheck // Reproduce the classical initiator vectors.
 		Pattern:               h,
 		Initiator:             true,
 		Prologue:              prologue,
@@ -87,7 +87,7 @@ func writeHandshake(out io.Writer, cs CipherSuite, h HandshakePattern, pskPlacem
 		PresharedKeyPlacement: pskPlacement,
 	}
 	configR := configI
-	configR.Random = hexReader(key4)
+	configR.Random = hexReader(key4) //nolint:staticcheck // Reproduce the classical responder vectors.
 	configR.Initiator = false
 
 	var pskName string
