@@ -214,6 +214,8 @@ func TestMessageLenMatchesWriteMessage(t *testing.T) {
 					writer, reader = hsR, hsI
 				}
 				want := writer.messageLen(5)
+				assertEqual(t, writer.MessageOverhead(), want-5)
+				assertEqual(t, reader.MessageOverhead(), want-5)
 				msg, _, _, err := writer.WriteMessage(nil, []byte("hello"))
 				assertNoError(t, err)
 				if len(msg) != want {
@@ -230,6 +232,25 @@ func TestMessageLenMatchesWriteMessage(t *testing.T) {
 				assertNoError(t, err)
 				assertEqual(t, string(got), "hello")
 			}
+			assertEqual(t, hsI.MessageOverhead(), 0)
+			assertEqual(t, hsR.MessageOverhead(), 0)
 		}
 	}
+}
+
+func TestMessageOverheadAfterFailure(t *testing.T) {
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	key, err := cs.GenerateKeypair(nil)
+	assertNoError(t, err)
+	hs, err := NewHandshakeState(Config{
+		CipherSuite:   cs,
+		Pattern:       HandshakeIN,
+		Initiator:     true,
+		StaticKeypair: DHKey{Private: key.Private, Public: key.Public[:31]},
+	})
+	assertNoError(t, err)
+	assertNotEqual(t, hs.MessageOverhead(), 0)
+	_, _, _, err = hs.WriteMessage(nil, nil)
+	assertError(t, err)
+	assertEqual(t, hs.MessageOverhead(), 0)
 }
