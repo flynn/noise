@@ -471,7 +471,11 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	if s.msgIdx >= len(s.messagePatterns) {
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
 	}
-	if len(payload) > MaxMsgLen || s.messageLen(len(payload)) > MaxMsgLen {
+	if len(payload) > MaxMsgLen {
+		return nil, nil, nil, ErrMessageTooLong
+	}
+	msgLen := s.messageLen(len(payload))
+	if msgLen > MaxMsgLen {
 		return nil, nil, nil, ErrMessageTooLong
 	}
 
@@ -479,6 +483,7 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 		return nil, nil, nil, ErrMissingPSK
 	}
 
+	out = slices.Grow(out, msgLen)
 	out, err := s.writeMessage(out, payload)
 	if err != nil {
 		s.failed = true
