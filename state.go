@@ -954,6 +954,16 @@ func (s *HandshakeState) MessageIndex() int {
 	return s.msgIdx
 }
 
+// MessageOverhead returns the wire length in bytes of the next handshake
+// message excluding its payload, or 0 once the handshake is complete or failed.
+// Callers can pre-size out to MessageOverhead()+len(payload) before [HandshakeState.WriteMessage].
+func (s *HandshakeState) MessageOverhead() int {
+	if s.failed || s.msgIdx >= len(s.messagePatterns) {
+		return 0
+	}
+	return s.messageOverhead(s.publicKeyLen)
+}
+
 // PeerEphemeral returns the remote peer's ephemeral key from a successful
 // ReadMessage or from Config. For classical fallback, if the first message
 // received by the responder begins with an ephemeral key and decryption
